@@ -14,6 +14,8 @@ def _compare(norm, stock, x, *, fused):
     x.requires_grad_()
     inputs = (x, norm.weight) if norm.weight.requires_grad else (x,)
     dy = torch.randn_like(x) if x.size(1) == 1 else torch.randn(*x.shape, 2, device=x.device, dtype=x.dtype)[..., 0]
+    if x.size(1) == 1:
+        dy = torch._neg_view(dy)
     saved = [t.detach().clone() for t in (x, norm.weight, dy)]
     expected = stock(x)
     reference = torch.autograd.grad(expected, inputs, dy)
@@ -49,6 +51,7 @@ def run(ctx):
         # At small magnitudes the configured epsilon materially affects both passes.
         short = x.detach()[:1, :1] * 0.01
         record_check(checks, f"{width}_one_row", partial(compare, short, fused=True))
+        record_check(checks, f"{width}_neg_view", partial(compare, torch._neg_view(x.detach()), fused=False))
         record_check(checks, f"{width}_strided", partial(compare, x.detach().transpose(0, 1), fused=False))
         record_check(checks, f"{width}_fp32_input", partial(compare, x.detach().float(), fused=False))
         norm.float()

@@ -14,6 +14,7 @@ def _supports_fusion(tensor: torch.Tensor) -> bool:
         type(tensor) in (torch.Tensor, nn.Parameter)
         and tensor.is_cuda
         and tensor.dtype == torch.bfloat16
+        and not tensor.is_neg()
         and tensor.is_contiguous()
         and tensor.storage_offset() % 8 == 0
     )

@@ -40,7 +40,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, weight = ctx.saved_tensors
-        dy = dy.contiguous()
+        dy = dy.resolve_neg().contiguous()
         if dy.storage_offset() % 8:
             dy = dy.clone()
         return _launch(x, weight, ctx.eps, dy), None, None
