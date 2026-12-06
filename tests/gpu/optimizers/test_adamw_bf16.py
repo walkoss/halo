@@ -3,13 +3,14 @@
 
 import copy
 import math
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 
 from halo.kernels.lowp.quantization import cached_fake_quant
-from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.adamw_bf16 import AdamWBF16, _tensors_per_launch
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
 from tests.common.harness import gpu_test_main, record_check
@@ -575,6 +576,37 @@ def test_restore_replays_the_rounding():
     print("  PASSED: restored optimizers round as the uninterrupted run did")
 
 
+def test_grouped_step_matches_single_launches_across_skip():
+    """A skipped grouped update must not advance the rounding sequence of either parameter group."""
+    gen = torch.Generator(device="cuda").manual_seed(19)
+    params = [nn.Parameter(torch.randn(n, device="cuda", generator=gen).bfloat16()) for n in (4096, 32784)]
+    if torch.cuda.get_device_capability() == (9, 0):
+        assert _tensors_per_launch(params[0].device) > 1, "Hopper must take the grouped path"
+    reference = copy.deepcopy(params)
+
+    def build(weights):
+        return AdamWBF16(
+            [
+                {"params": [p], "param_names": [f"layer.{i}"], "lr": 1e-3 * (i + 1), "weight_decay": i * 0.1}
+                for i, p in enumerate(weights)
+            ]
+        )
+
+    grouped, single = build(params), build(reference)
+    for skipped in (False, True, False):
+        for p, q in zip(params, reference, strict=True):
+            p.grad = torch.randn(p.shape, device="cuda", generator=gen).bfloat16()
+            q.grad = p.grad.clone()
+        grouped.skip_next_step_if(torch.tensor(skipped, device="cuda"))
+        grouped.step()
+        grouped.settle_step(skipped)
+        if not skipped:
+            with patch("halo.optimizers.adamw_bf16._tensors_per_launch", return_value=1):
+                single.step()
+        assert all(torch.equal(p, q) for p, q in zip(params, reference, strict=True))
+        assert_optimizer_state_bit_exact(single.state_dict(), grouped.state_dict())
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -601,6 +633,11 @@ def run(ctx) -> dict:
     )
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
+    record_check(
+        checks,
+        "grouped_step_matches_single_launches_across_skip",
+        test_grouped_step_matches_single_launches_across_skip,
+    )
     return {"checks": checks}
 
 
