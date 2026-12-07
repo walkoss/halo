@@ -81,6 +81,23 @@ def test_repeated_projection_with_fallback_and_retained_graph():
     torch.testing.assert_close((actual, first, second), (expected, grad, grad), rtol=0, atol=0)
 
 
+def test_inference_weight_without_a_version_counter_recomputes():
+    with torch.inference_mode():
+        base = nn.Linear(32, 8, bias=False).requires_grad_(False)
+    assert torch.is_inference(base.weight)
+    x = torch.randn(5, 32)
+    adapter = nn.Linear(32, 8, bias=False)
+
+    def layer(x):
+        return (base(x) + adapter(x)).square()
+
+    expected = torch.autograd.grad(layer(x).sum(), adapter.weight)
+    base.forward = MethodType(mlp_checkpoint._linear, base)
+    run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), [base])
+    actual = torch.autograd.grad(run(layer, x).sum(), adapter.weight)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("mutate_weight", [False, True])
 def test_replay_rejects_mutation(mutate_weight):
     base = nn.Linear(32, 8, bias=False).requires_grad_(False)

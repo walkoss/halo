@@ -153,6 +153,7 @@ def _linear(self, input):
         and input.device == weight.device
         and self.bias is None
         and not weight.requires_grad
+        and not torch.is_inference(weight)
         and torch.is_grad_enabled()
         and (not torch.is_autocast_enabled(device_type) or torch.get_autocast_dtype(device_type) == input.dtype)
     )
