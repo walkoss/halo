@@ -1,6 +1,7 @@
 """Selective checkpointing of frozen Muse Glimmer MLP projections on one device."""
 
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial, wraps
 from types import MethodType
 from weakref import ref
@@ -9,11 +10,90 @@ import torch
 from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
-from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextModel
+from transformers.loss.loss_utils import ForCausalLMLoss
+from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+    MuseGlimmerForConditionalGeneration,
+    MuseGlimmerTextModel,
+)
 
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
+_LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
+
 _projection_modes = ContextVar("projection_modes", default=None)
+_loss_plan = ContextVar("loss_plan", default=None)
+
+
+@dataclass
+class _LossPlan:
+    decoder: nn.Module
+    labels: torch.Tensor
+    compact: bool = False
+
+
+def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
+    plan = _loss_plan.get()
+    if plan is None or not plan.compact or labels is not plan.labels:
+        return ForCausalLMLoss(logits, labels, vocab_size, *args, **kwargs)
+    if (
+        type(logits) is not torch.Tensor
+        or logits.dtype != torch.bfloat16
+        or logits.device != labels.device
+        or logits.shape != (*labels.shape, vocab_size)
+        or not logits.is_contiguous()
+        or args
+        or not _LOSS_OVERRIDES.isdisjoint(kwargs)
+    ):
+        raise RuntimeError(
+            "Muse logits or loss options changed after budgeting for compact CE; "
+            "use gradient_checkpointing_plan: auto to keep the native loss."
+        )
+    logps, mask = next_token_logprobs(logits, labels)
+    # One class per row keeps the native NLL reduction and its backward scaling, even for an empty mask.
+    targets = torch.where(mask, 0, LABEL_IGNORE_INDEX)
+    return nn.functional.nll_loss(logps.reshape(-1, 1), targets.flatten(), ignore_index=LABEL_IGNORE_INDEX)
+
+
+@wraps(MuseGlimmerForConditionalGeneration.forward)
+def _sft_forward(self, *args, **kwargs):
+    labels = kwargs.get("labels")
+    head = self.lm_head
+    plan = None
+    if (
+        self.training
+        and torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and self.loss_function is _causal_loss
+        and len(args) <= 1
+        and "logits_to_keep" not in kwargs
+        and _LOSS_OVERRIDES.isdisjoint(kwargs)
+        and type(labels) is torch.Tensor
+        and labels.ndim == 2
+        and labels.dtype == torch.long
+        and type(head) is nn.Linear
+        and "forward" not in vars(head)
+        and not head._forward_hooks
+        and not head._forward_pre_hooks
+        and type(head.weight) is nn.Parameter
+        and head.weight.is_contiguous()
+        and head.weight.dtype == torch.bfloat16
+        and not head.weight.requires_grad
+        and head.weight.device == labels.device
+        and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+    ):
+        plan = _LossPlan(self.model.language_model, labels)
+    token = _loss_plan.set(plan)
+    try:
+        return MuseGlimmerForConditionalGeneration.forward(self, *args, **kwargs)
+    finally:
+        _loss_plan.reset(token)
+
+
+def _install_compact_loss(model):
+    if "forward" not in vars(model) and model.loss_function is ForCausalLMLoss:
+        model.loss_function = _causal_loss
+        model.forward = MethodType(_sft_forward, model)
 
 
 def _linear(self, input):
@@ -49,13 +129,23 @@ def _selective_checkpoint(original, projections):
     return run
 
 
-def _budget(config, tokens, device):
+def _budget(config, tokens, device, plan=None):
     free, capacity = torch.cuda.mem_get_info(device)
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     # Reserve all decoder inputs and the unchunked loss (logits, log-softmax, and both gradients in fp32).
     working = tokens * (2 * config.hidden_size * config.num_hidden_layers + 4 * 4 * config.vocab_size)
     contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
-    return min(contraction_weights, available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION)))
+    budget = available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION))
+    if plan is not None and budget < contraction_weights:
+        # bf16 logits + tanh and two bf16 gradient planes, or an fp32 metrics upcast.
+        # Batched shifted metrics may also flatten into a contiguous fp32 copy.
+        plane_bytes = 8 if plan.labels.size(0) == 1 else 12
+        chunk = min(plan.labels.size(1), logit_chunk_rows(config.vocab_size))
+        saved = config.vocab_size * ((16 - plane_bytes) * tokens - 12 * chunk)
+        if saved > 0:
+            plan.compact = True
+            budget += saved
+    return min(contraction_weights, budget)
 
 
 def _plan(layers, tokens, budget, device):
@@ -120,7 +210,16 @@ def _prepare(model, args, kwargs):
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
         return
     tokens = inputs.size(0) * inputs.size(1)
-    budget = _budget(model.config, tokens, inputs.device)
+    plan = _loss_plan.get()
+    if plan is not None and not (
+        plan.decoder is model
+        and plan.labels.device == inputs.device
+        and plan.labels.shape == inputs.shape[:2]
+        and type(adapter := getattr(getattr(layers[0], "mlp", None), "down_proj", None)) is Linear
+        and not (adapter.merged or adapter.disable_adapters or adapter.lora_variant)
+    ):
+        plan = None
+    budget = _budget(model.config, tokens, inputs.device, plan)
     if budget <= 0:
         return
     for layer, projections in _plan(layers, tokens, budget, inputs.device).items():
@@ -139,5 +238,7 @@ def install_mlp_checkpoint(model: nn.Module) -> None:
     if any(hasattr(m, "_hf_hook") for m in model.modules()):
         return
     for module in model.modules():
+        if type(module) is MuseGlimmerForConditionalGeneration:
+            _install_compact_loss(module)
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
             module.register_forward_pre_hook(_prepare, with_kwargs=True)

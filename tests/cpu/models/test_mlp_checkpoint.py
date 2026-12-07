@@ -12,7 +12,9 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
+from halo.kernels import logprobs
 from halo.models import mlp_checkpoint
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 pytestmark = pytest.mark.cpu
 
@@ -106,6 +108,69 @@ def test_budget_prioritizes_contractions_and_reprices_longer_rows():
 
     a.mlp.down_proj.base_layer = CustomLinear(32, 8, bias=False, dtype=torch.bfloat16).requires_grad_(False)
     assert not plan(1)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_compact_loss_preserves_native_mean_and_scaled_gradient(monkeypatch, empty):
+    torch.manual_seed(19)
+    logits = torch.randn(2, 7, 41, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(41, (2, 7))
+    labels[:, :4] = -100
+    if empty:
+        labels.fill_(-100)
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 3 * 41)
+    expected = mlp_checkpoint.ForCausalLMLoss(logits, labels, 41)
+    token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, labels, compact=True))
+    try:
+        actual = mlp_checkpoint._causal_loss(logits, labels, 41)
+    finally:
+        mlp_checkpoint._loss_plan.reset(token)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(
+        torch.autograd.grad(-0.37 * actual, logits), torch.autograd.grad(-0.37 * expected, logits), rtol=0, atol=0
+    )
+
+
+def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monkeypatch):
+    config = SimpleNamespace(hidden_size=8, intermediate_size=256, num_hidden_layers=2, vocab_size=128)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16000, 20000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
+    native = mlp_checkpoint._budget(config, 8, 0)
+    for batch, saved in [(1, 8), (2, 4)]:
+        plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch))
+        assert mlp_checkpoint._budget(config, 8, 0, plan) == native + (8 * saved - 12) * 128
+        assert plan.compact
+
+
+def test_compact_loss_leaves_muse_logits_and_custom_loss_untouched():
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
+    model.lm_head.requires_grad_(False)
+    ids = torch.arange(8).view(1, -1)
+    expected = model(ids, labels=ids, use_cache=False)
+    mlp_checkpoint.install_mlp_checkpoint(model)
+    assert model.loss_function is mlp_checkpoint.ForCausalLMLoss
+    mlp_checkpoint._install_compact_loss(model)
+    plans = []
+
+    def authorize(decoder, args):
+        plan = mlp_checkpoint._loss_plan.get()
+        plans.append(plan)
+        if plan is not None:
+            plan.compact = True
+
+    model.model.language_model.register_forward_pre_hook(authorize)
+    actual = model(ids, labels=ids, use_cache=False)
+    assert plans[-1].compact
+    torch.testing.assert_close((actual.logits, actual.loss), (expected.logits, expected.loss), rtol=0, atol=0)
+    scaled = model(ids, labels=ids, use_cache=False, num_items_in_batch=14)
+    assert plans[-1] is None
+    torch.testing.assert_close(scaled.loss, expected.loss / 2)
+    model.loss_function = lambda *args, **kwargs: ids.sum()
+    assert model(ids, labels=ids, use_cache=False).loss == ids.sum()
+    assert plans[-1] is None
+    assert mlp_checkpoint._loss_plan.get() is None
 
 
 if __name__ == "__main__":
