@@ -1,16 +1,21 @@
-"""Instance-local fusion of Muse Glimmer's frozen text norms."""
+"""Fusion of Muse Glimmer's frozen text norms and split-half rotary embeddings."""
 
 from types import MethodType
 
 import torch
 from torch import nn
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
     MuseGlimmerTextCenteredRMSNorm,
+    apply_rotary_pos_emb,
 )
 
 from halo.kernels.centered_rms_norm import centered_rms_norm
+from halo.kernels.rotary import Rotary
+
+_warmed_rotations = set()
 
 
 def _supports_fusion(tensor: torch.Tensor) -> bool:
@@ -22,6 +27,48 @@ def _supports_fusion(tensor: torch.Tensor) -> bool:
         and tensor.is_contiguous()
         and tensor.storage_offset() % 8 == 0
     )
+
+
+def _rotary(q, k, cos, sin, unsqueeze_dim=1):
+    if (
+        unsqueeze_dim == 1
+        and type(q) is type(k) is torch.Tensor
+        and q.ndim == k.ndim == 4
+        and q.numel()
+        and q.shape[0] == k.shape[0]
+        and q.shape[2:] == k.shape[2:]
+        and q.size(-1) == 128
+        and q.device == k.device == cos.device == sin.device
+        and cos.shape == sin.shape
+        and cos.shape[1:] == q.shape[2:]
+        and cos.size(0) in (1, q.size(0))
+        and not (cos.requires_grad or sin.requires_grad)
+        and (q.device, q.size(1)) in _warmed_rotations
+        and (k.device, k.size(1)) in _warmed_rotations
+    ):
+        rows = q.transpose(1, 2), k.transpose(1, 2)
+        if all(_supports_fusion(t) for t in (*rows, cos, sin)):
+            return tuple(Rotary.apply(x, cos, sin).transpose(1, 2) for x in rows)
+    return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim)
+
+
+def _patch_rotary(attention):
+    weight = attention.q_proj.weight
+    if not _supports_fusion(weight) or modeling_muse_glimmer.apply_rotary_pos_emb not in (
+        apply_rotary_pos_emb,
+        _rotary,
+    ):
+        return
+    for heads in (attention.config.num_attention_heads, attention.config.num_key_value_heads):
+        key = weight.device, heads
+        if key in _warmed_rotations or not 0 < heads <= 32 or heads & (heads - 1):
+            continue
+        with torch.inference_mode(False), torch.enable_grad():
+            x = weight.new_zeros((1, 2, heads, 128), requires_grad=True)
+            table = weight.new_zeros((1, 2, 128))
+            Rotary.apply(x, table, table).backward(x.detach())
+        _warmed_rotations.add(key)
+    modeling_muse_glimmer.apply_rotary_pos_emb = _rotary
 
 
 def _forward(self, x):
@@ -57,6 +104,7 @@ def apply_centered_rms_norm(model: nn.Module) -> None:
         if type(module) is MuseGlimmerTextCenteredRMSNorm:
             weight, width, forward = module.weight, module.weight.numel(), _forward
         elif type(module) is MuseGlimmerTextAttention and module.head_dim == 128:
+            _patch_rotary(module)
             weight, width, forward = module.q_proj.weight, module.head_dim, _qk_forward
             module = module.qk_norm
             if type(module) is not MuseGlimmerRMSNorm or module.with_scale:

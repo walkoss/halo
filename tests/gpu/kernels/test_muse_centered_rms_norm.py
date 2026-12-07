@@ -1,14 +1,17 @@
-"""Muse Glimmer's frozen centered RMSNorm and eager fallbacks against Transformers autograd."""
+"""Muse Glimmer's frozen text norms and rotary embeddings against Transformers autograd."""
 
 from functools import partial
+from unittest.mock import patch
 
 import torch
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextAttention,
     MuseGlimmerTextCenteredRMSNorm,
 )
 
+from halo.kernels.rotary import Rotary
 from halo.models.centered_rms_norm import apply_centered_rms_norm
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
@@ -43,6 +46,22 @@ def _compare(norm, stock, x, *, fused, dy=None):
         torch.testing.assert_close(tensor, original, rtol=0, atol=0)
 
 
+def _compare_rotary(device, stock, batches, trainable):
+    q, k = [torch.randn(2, 17, h, 128, device=device, dtype=torch.bfloat16).transpose(1, 2) for h in (32, 2)]
+    cos, sin = torch.randn(2, batches, 17, 128, device=device, dtype=q.dtype).unbind()
+    inputs = (q, k, cos, sin) if trainable else (q, k)
+    for x in inputs:
+        x.requires_grad_()
+    dy = torch.randn_like(q), torch.randn_like(k).contiguous()
+    expected = stock(q, k, cos, sin)
+    reference = torch.autograd.grad(expected, inputs, dy)
+    actual = modeling_muse_glimmer.apply_rotary_pos_emb(q, k, cos, sin)
+    for got, want in zip(actual, expected, strict=True):
+        assert (type(got.grad_fn) is type(want.grad_fn)) == trainable
+        torch.testing.assert_close(got, want, rtol=0, atol=0, check_stride=True)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, dy), reference, rtol=0, atol=0)
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_centered_rms_norm")
 def run(ctx):
     torch.manual_seed(42)
@@ -70,7 +89,16 @@ def run(ctx):
     attn = MuseGlimmerTextAttention(config, layer_idx=0).to(ctx.device, torch.bfloat16)
     norm = attn.qk_norm
     compare = partial(_compare, norm, norm.forward)
+    rotary = partial(_compare_rotary, ctx.device, modeling_muse_glimmer.apply_rotary_pos_emb)
     apply_centered_rms_norm(attn)
+    record_check(checks, "rotary_broadcast", partial(rotary, 1, False))
+    record_check(checks, "rotary_batched", partial(rotary, 2, False))
+    record_check(checks, "rotary_trainable", partial(rotary, 2, True))
+    config._attn_implementation = "eager"
+    x = torch.randn(2, 17, 128, device=ctx.device, dtype=torch.bfloat16)
+    with patch.object(Rotary, "apply", wraps=Rotary.apply) as rotate:
+        attn(x, position_embeddings=(x.cos(), x.sin()))
+        assert rotate.call_count == 2
     for heads in (32, 2):
         rows = torch.randn(2, 17, heads, 128, device=ctx.device, dtype=torch.bfloat16)
         x = rows.transpose(1, 2)
