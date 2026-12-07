@@ -205,6 +205,21 @@ def test_budget_accounts_for_free_allocator_blocks_and_growth_of_loss_buffers(mo
     assert not plan.compact
 
 
+def test_loss_switch_tracks_activation_size_not_weight_size(monkeypatch):
+    config = SimpleNamespace(hidden_size=8, intermediate_size=32, num_hidden_layers=2, vocab_size=128)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (42000, 45000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
+    for tokens in (8, 16):
+        plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, tokens))
+        native = mlp_checkpoint._budget(config, tokens, 0)
+        assert native > 2 * 8 * 32 * 2  # Both fit more than the contraction weights.
+        budget = mlp_checkpoint._budget(config, tokens, 0, plan)
+        assert plan.compact == (tokens == 16)
+        assert (budget > native) == plan.compact
+
+
 def test_budget_prioritizes_contractions_and_reprices_longer_rows():
     layers = [nn.Module(), nn.Module()]
     for layer in layers:

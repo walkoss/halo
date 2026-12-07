@@ -211,9 +211,10 @@ def _budget(config, tokens, device, plan=None):
     # Reserve all decoder inputs and the unchunked loss (logits, log-softmax, and both gradients in fp32).
     working = tokens * (2 * config.hidden_size * config.num_hidden_layers + 4 * 4 * config.vocab_size)
     budget = available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION))
-    # Keep the loss policy independent of how many projections we choose to retain.
-    contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
-    if plan is not None and budget < contraction_weights:
+    # Trade a second log-softmax for fewer MLP replays only when the native workspace
+    # crowds out projection outputs. Their size, unlike the weight size, scales with tokens.
+    mlp_bytes = 2 * tokens * config.num_hidden_layers * (config.hidden_size + 2 * config.intermediate_size)
+    if plan is not None and budget < mlp_bytes:
         # bf16 logits + tanh and two bf16 gradient planes, or an fp32 metrics upcast.
         # A batched shifted copy fits within the backward reserve unless metrics upcast.
         plane_bytes = 8 if plan.labels.size(0) == 1 or plan.bf16_metrics else 12
