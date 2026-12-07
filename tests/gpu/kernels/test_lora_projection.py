@@ -73,7 +73,8 @@ def run(ctx):
     torch.manual_seed(42)
     checks = {}
     for width in (256, 4096, 6656, 19968):
-        config = LoraConfig(target_modules=["0"], r=64, lora_alpha=93, lora_dropout=0.05, init_lora_weights=False)
+        # 257 / 64 is halfway between adjacent bf16 values.
+        config = LoraConfig(target_modules=["0"], r=64, lora_alpha=257, lora_dropout=0.05, init_lora_weights=False)
         base = nn.Sequential(nn.Linear(256, width, bias=False))
         model = get_peft_model(base, config).to(ctx.device, torch.bfloat16)
         layer = base[0]
@@ -85,6 +86,10 @@ def run(ctx):
         if width == 4096:
             record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
+            with nn.modules.module.register_module_forward_hook(
+                lambda m, _, y: -y if m is layer.lora_B["default"] else None
+            ):
+                record_check(checks, "global_hook", partial(compare, x, False))
             record_check(checks, "partial_tile", partial(compare, x[:, :13], False))
             with model.disable_adapter():
                 record_check(checks, "disabled", partial(compare, x, False))

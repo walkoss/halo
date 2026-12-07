@@ -5,6 +5,7 @@ from types import MethodType
 import torch
 from peft.tuners.lora.layer import Linear
 from torch import nn
+from torch.nn.modules import module
 
 from halo.kernels.lora_projection import LoraProjection
 
@@ -53,7 +54,9 @@ def _forward(self, x, *args, **kwargs):
     base = self.base_layer(x)
     hidden = a(self.lora_dropout[name](self._cast_input_dtype(x, a.weight.dtype)))
     if (
-        _is_dense_bf16(base)
+        not (module._global_forward_hooks or module._global_forward_pre_hooks)
+        and not (module._global_backward_hooks or module._global_backward_pre_hooks)
+        and _is_dense_bf16(base)
         and _is_dense_bf16(hidden)
         and base.device == hidden.device == b.weight.device
         and hidden.shape[-1] == 64

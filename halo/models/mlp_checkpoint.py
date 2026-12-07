@@ -227,7 +227,8 @@ def _prepare(model, args, kwargs):
         return
     for layer, projections in _plan(layers, tokens, budget, inputs.device).items():
         for projection in projections:
-            projection.forward = MethodType(_linear, projection)
+            if "forward" not in vars(projection):
+                projection.forward = MethodType(_linear, projection)
         layer._gradient_checkpointing_func = _selective_checkpoint(layer._gradient_checkpointing_func, projections)
 
 

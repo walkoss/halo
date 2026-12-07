@@ -1,0 +1,97 @@
+"""CUDA loss and selective checkpoint replay against stock Muse Glimmer autograd."""
+
+from functools import partial
+from unittest.mock import patch
+
+import torch
+from peft import LoraConfig, get_peft_model
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils._python_dispatch import TorchDispatchMode
+from transformers.loss.loss_utils import ForCausalLMLoss
+
+from halo.kernels import logprobs
+from halo.models import mlp_checkpoint
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
+
+
+def _compact_loss(device):
+    vocab = 202048
+    logits = torch.randn(2, 19, vocab, device=device, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(vocab, (2, 38), device=device)[:, 1::2]
+    labels[0] = -100
+    labels[1, 8:10] = -100
+    labels[1, -1] = vocab - 1
+    expected = ForCausalLMLoss(logits, labels, vocab)
+    token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, labels, compact=True))
+    try:
+        with patch.object(logprobs, "LOGIT_CHUNK_ELEMENTS", 8 * vocab):
+            actual = mlp_checkpoint._causal_loss(logits, labels, vocab)
+    finally:
+        mlp_checkpoint._loss_plan.reset(token)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(-0.37 * actual, logits), torch.autograd.grad(-0.37 * expected, logits), rtol=0, atol=0
+    )
+
+
+class _ProjectionCalls(TorchDispatchMode):
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = weight.T
+        self.rows = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten.mm.default and args[1].is_set_to(self.weight):
+            self.rows.append(args[0].size(0))
+        return func(*args, **(kwargs or {}))
+
+
+def _replay(device):
+    base = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).to(device, torch.bfloat16)
+    config = LoraConfig(r=4, target_modules=r".*language_model\.layers\.\d+\.mlp\..*_proj", init_lora_weights=False)
+    model = get_peft_model(base, config).train()
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    decoder = base.model.language_model
+    params = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    batches = [torch.randint(decoder.config.vocab_size, (1, n), device=device) for n in (11, 71)]
+
+    def evaluate():
+        results = []
+        with (
+            sdpa_kernel(SDPBackend.MATH),
+            _ProjectionCalls(decoder.layers[0].mlp.gate_proj.base_layer.weight) as calls,
+        ):
+            outputs = [model(input_ids=ids, labels=ids, use_cache=False) for ids in batches]
+            for out in outputs:
+                grads = torch.autograd.grad(-0.37 * out.loss, tuple(params.values()))
+                results.append((out.logits.detach(), out.loss.detach(), dict(zip(params, grads, strict=True))))
+        return results, calls.rows
+
+    expected, stock_calls = evaluate()
+    mlp_checkpoint.install_mlp_checkpoint(base)
+    # Fixed headroom fits all short-row projections, but only contractions with compact CE on the long row.
+    with (
+        patch.object(torch.cuda, "mem_get_info", return_value=(1 << 20, 1 << 20)),
+        patch.object(torch.cuda, "memory_reserved", torch.cuda.memory_allocated),
+        patch.object(logprobs, "LOGIT_CHUNK_ELEMENTS", 4 * decoder.config.vocab_size),
+        patch.object(mlp_checkpoint, "next_token_logprobs", wraps=logprobs.next_token_logprobs) as compact,
+    ):
+        actual, cached_calls = evaluate()
+        assert compact.call_count == 1 and compact.call_args.args[1] is batches[1]
+    assert stock_calls == [11, 71, 11, 71]
+    assert cached_calls == [11, 71, 71]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_mlp_checkpoint")
+def run(ctx):
+    torch.manual_seed(47)
+    checks = {}
+    record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
+    record_check(checks, "peft_replay", partial(_replay, ctx.device))
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

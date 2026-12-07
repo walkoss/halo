@@ -536,14 +536,18 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
-    if peft_config is not None and sft_config.world_size == 1 and model.config.model_type == "muse_glimmer":
+    if (
+        peft_config is not None
+        and model.config.model_type == "muse_glimmer"
+        and not is_vlm
+        and sft_config.world_size == 1
+        and sft_config.n_gpu == 1
+        and not sft_config.activation_offloading
+        and not (sft_config.torch_compile or trainer.is_deepspeed_enabled or trainer.is_fsdp_enabled)
+    ):
         install_lora_projection(trainer.model)
         if (
-            not is_vlm
-            and sft_config.n_gpu == 1
-            and not sft_config.activation_offloading
-            and not (sft_config.torch_compile or trainer.is_deepspeed_enabled or trainer.is_fsdp_enabled)
-            and args.gradient_checkpointing_plan == "off"
+            args.gradient_checkpointing_plan == "off"
             and sft_config.activation_checkpointing
             and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
         ):
