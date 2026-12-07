@@ -19,13 +19,18 @@ from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 pytestmark = pytest.mark.cpu
 
 
+class CustomLinear(nn.Linear):
+    pass
+
+
 class _Count(TorchDispatchMode):
-    def __init__(self):
+    def __init__(self, shape=(32, 8)):
         super().__init__()
+        self.shape = shape
         self.calls = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func == torch.ops.aten.mm.default and args[1].shape == (32, 8):
+        if func == torch.ops.aten.mm.default and args[1].shape == self.shape:
             self.calls += 1
         return func(*args, **(kwargs or {}))
 
@@ -88,6 +93,68 @@ def test_replay_rejects_mutation(mutate_weight):
         out.sum().backward()
 
 
+def _adapted():
+    base = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+    config = LoraConfig(r=2, lora_dropout=0.25, init_lora_weights=False)
+    return Linear(base, "default", config, r=2)
+
+
+def test_attention_replay_preserves_dropout_and_adapter_gradients():
+    torch.manual_seed(47)
+    layer = nn.Module()
+    attn = layer.self_attn = nn.Module()
+    attn.q_proj, attn.o_proj = _adapted(), _adapted()
+    attn.gate_proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+    x = torch.randn(2, 5, 8, dtype=torch.bfloat16, requires_grad=True)
+    adapters = [p for p in attn.parameters() if p.requires_grad]
+    original = partial(checkpoint, use_reentrant=False)
+    rng = torch.get_rng_state()
+
+    def forward(x):
+        return attn.o_proj(attn.q_proj(x) * attn.gate_proj(x).sigmoid()).square()
+
+    def evaluate(run):
+        torch.set_rng_state(rng)
+        out = run(forward, x)
+        grads = torch.autograd.grad(out.sum(), (x, *adapters))
+        return out, grads, torch.get_rng_state()
+
+    with _Count((8, 8)) as eager:
+        expected = evaluate(original)
+    assert len(adapters) == 4 and all(g.any() for g in expected[1])
+    assert not torch.equal(expected[-1], rng)
+    projections = mlp_checkpoint._plan([layer], 10, 3 * 10 * 8 * 2, x.device)[layer]
+    assert projections == [attn.q_proj.base_layer, attn.gate_proj, attn.o_proj.base_layer]
+    for base in projections:
+        base.forward = MethodType(mlp_checkpoint._linear, base)
+    with _Count((8, 8)) as cached:
+        actual = evaluate(mlp_checkpoint._selective_checkpoint(original, projections))
+    # Each square base still runs its forward and input-gradient GEMMs, but not a second forward.
+    assert (eager.calls, cached.calls) == (9, 6)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_attention_plan_spends_only_remaining_budget_and_skips_unsafe_bases():
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.up_proj = _adapted()
+    attn = layer.self_attn = nn.Module()
+    for name in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
+        setattr(attn, name, _adapted())
+    plan = partial(mlp_checkpoint._plan, [layer], 1, device=torch.device("cpu"))
+    mlp, q, gate, o = (p.base_layer for p in (layer.mlp.up_proj, attn.q_proj, attn.gate_proj, attn.o_proj))
+    assert plan(2 * 8 * 2) == {layer: [mlp, q]}
+    assert plan(6 * 8 * 2) == {layer: [mlp, q, gate, o]}
+    attn.q_proj, attn.o_proj = q, o
+    assert plan(6 * 8 * 2) == {layer: [mlp, gate]}
+    gate.register_forward_hook(lambda *args: None)
+    assert plan(6 * 8 * 2) == {layer: [mlp]}
+    attn.gate_proj = nn.Linear(8, 8, dtype=torch.bfloat16).requires_grad_(False)
+    assert plan(6 * 8 * 2) == {layer: [mlp]}
+    attn.gate_proj = CustomLinear(8, 8, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+    assert plan(6 * 8 * 2) == {layer: [mlp]}
+
+
 def test_prepare_preserves_a_wrapper_that_copied_checkpoint_attributes():
     original = partial(checkpoint, use_reentrant=False)
     installed = mlp_checkpoint._selective_checkpoint(original, [nn.Linear(8, 8)])
@@ -111,12 +178,13 @@ def test_budget_accounts_for_free_allocator_blocks_and_growth_of_loss_buffers(mo
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 10000))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 8000)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 4000)
-    assert mlp_checkpoint._budget(config, 1, 0) == 2 * (2 * 32 + 8) * 2
+    workspace_per_token = 2 * 8 * 2 + 16 * 128
+    margin = 1 - mlp_checkpoint.DENSE_BUDGET_FRACTION
+    assert mlp_checkpoint._budget(config, 1, 0) == 5000 - workspace_per_token - int(10000 * margin)
     assert mlp_checkpoint._budget(config, 2, 0) < 0
-    # With ample headroom the planner can save more activations than there are contraction weights.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (90000, 100000))
     plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, 16))
-    assert mlp_checkpoint._budget(config, 16, 0, plan) == 2 * 16 * (2 * 32 + 8) * 2
+    assert mlp_checkpoint._budget(config, 16, 0, plan) == 94000 - 16 * workspace_per_token - int(100000 * margin)
     assert not plan.compact
 
 
@@ -142,9 +210,6 @@ def test_budget_prioritizes_contractions_and_reprices_longer_rows():
     del a.mlp.gate_proj
     a.mlp.up_proj.base_layer._hf_hook = object()
     assert plan(1) == {a: [a.mlp.down_proj.base_layer]}
-
-    class CustomLinear(nn.Linear):
-        pass
 
     a.mlp.down_proj.base_layer = CustomLinear(32, 8, bias=False, dtype=torch.bfloat16).requires_grad_(False)
     assert not plan(1)

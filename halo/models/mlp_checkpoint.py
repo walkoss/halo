@@ -1,4 +1,4 @@
-"""Selective checkpointing of frozen Muse Glimmer MLP projections on one device."""
+"""Selective checkpointing of frozen Muse Glimmer decoder projections on one device."""
 
 from collections import deque
 from contextvars import ContextVar
@@ -209,8 +209,6 @@ def _budget(config, tokens, device, plan=None):
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     # Reserve all decoder inputs and the unchunked loss (logits, log-softmax, and both gradients in fp32).
     working = tokens * (2 * config.hidden_size * config.num_hidden_layers + 4 * 4 * config.vocab_size)
-    # Storing each gate, expansion and contraction once bounds the useful cache per microbatch.
-    projection_bytes = 2 * tokens * (2 * config.intermediate_size + config.hidden_size) * config.num_hidden_layers
     budget = available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION))
     # Keep the loss policy independent of how many projections we choose to retain.
     contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
@@ -223,18 +221,29 @@ def _budget(config, tokens, device, plan=None):
         if saved > 0:
             plan.compact = True
             budget += saved
-    return min(projection_bytes, budget)
+    return budget
 
 
 def _plan(layers, tokens, budget, device):
     selected = {}
-    # Equal GEMM work, but the contraction's result is narrower. Latest layers release their caches first.
-    for name in ("down_proj", "gate_proj", "up_proj"):
+    # MLP contractions save the most GEMM work per byte. Spend leftover headroom on the larger
+    # attention projections, not the narrow grouped-query K/V heads. Later layers release caches first.
+    for block, name in (
+        ("mlp", "down_proj"),
+        ("mlp", "gate_proj"),
+        ("mlp", "up_proj"),
+        ("self_attn", "q_proj"),
+        ("self_attn", "gate_proj"),
+        ("self_attn", "o_proj"),
+    ):
         for layer in reversed(layers):
-            adapter = getattr(getattr(layer, "mlp", None), name, None)
-            if type(adapter) is not Linear or adapter.merged or adapter.disable_adapters or adapter.lora_variant:
+            adapter = getattr(getattr(layer, block, None), name, None)
+            if type(adapter) is Linear and not (adapter.merged or adapter.disable_adapters or adapter.lora_variant):
+                projection = adapter.base_layer
+            elif block == "self_attn" and name == "gate_proj":
+                projection = adapter  # Glimmer's output gate need not carry an adapter.
+            else:
                 continue
-            projection = getattr(adapter, "base_layer", None)
             if type(projection) is not nn.Linear or projection.bias is not None:
                 continue
             weight = getattr(projection, "weight", None)
