@@ -18,7 +18,6 @@ from halo.models.centered_rms_norm import apply_centered_rms_norm
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
-from halo.models.mlp_checkpoint import install_mlp_checkpoint
 from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
 from halo.runtime.ranks import is_global_main_process
 
@@ -139,6 +138,5 @@ def finalize_loaded_model(
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
     apply_centered_rms_norm(model)
-    install_mlp_checkpoint(model)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)

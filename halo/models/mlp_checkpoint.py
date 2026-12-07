@@ -3,8 +3,10 @@
 from contextvars import ContextVar
 from functools import partial, wraps
 from types import MethodType
+from weakref import ref
 
 import torch
+from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextModel
@@ -42,6 +44,8 @@ def _selective_checkpoint(original, projections):
         return original(forward, *args, **kwargs)
 
     run.projection_checkpoint = original
+    run.projection_owner = ref(run)
+    run.projections = projections
     return run
 
 
@@ -54,18 +58,28 @@ def _budget(config, tokens, device):
     return min(contraction_weights, available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION)))
 
 
-def _plan(layers, tokens, budget):
+def _plan(layers, tokens, budget, device):
     selected = {}
     # Equal GEMM work, but the contraction's result is narrower. Latest layers release their caches first.
     for name in ("down_proj", "gate_proj", "up_proj"):
         for layer in reversed(layers):
-            projection = getattr(getattr(layer.mlp, name), "base_layer", None)
+            adapter = getattr(getattr(layer, "mlp", None), name, None)
+            if type(adapter) is not Linear or adapter.merged or adapter.disable_adapters or adapter.lora_variant:
+                continue
+            projection = getattr(adapter, "base_layer", None)
+            if type(projection) is not nn.Linear or projection.bias is not None:
+                continue
+            weight = getattr(projection, "weight", None)
             if (
-                type(projection) is not nn.Linear
-                or projection.bias is not None
-                or type(projection.weight) is not nn.Parameter
-                or projection.weight.requires_grad
-                or projection.weight.dtype != torch.bfloat16
+                type(weight) is not nn.Parameter
+                or weight.requires_grad
+                or weight.dtype != torch.bfloat16
+                or weight.device != device
+                or weight.shape != (projection.out_features, projection.in_features)
+                or not weight.is_contiguous()
+                or hasattr(projection, "_hf_hook")
+                or projection._forward_hooks
+                or projection._forward_pre_hooks
                 or ("forward" in vars(projection) and getattr(projection.forward, "__func__", None) is not _linear)
             ):
                 continue
@@ -82,14 +96,18 @@ def _prepare(model, args, kwargs):
     layers = []
     for layer in model.layers:
         current = getattr(layer, "_gradient_checkpointing_func", None)
-        original = getattr(current, "projection_checkpoint", current)
-        if current is not original:
-            layer._gradient_checkpointing_func = original
+        owner = getattr(current, "projection_owner", None)
+        if isinstance(owner, ref) and (installed := owner()) is not None:
+            # functools.wraps copies attributes. Retire the old plan without removing someone else's wrapper.
+            installed.projections.clear()
+            if current is installed:
+                current = layer._gradient_checkpointing_func = installed.projection_checkpoint
         if (
-            layer.gradient_checkpointing
-            and isinstance(original, partial)
-            and original.func is checkpoint
-            and original.keywords == {"use_reentrant": False}
+            getattr(layer, "gradient_checkpointing", False)
+            and type(current) is partial
+            and current.func is checkpoint
+            and not current.args
+            and current.keywords == {"use_reentrant": False}
         ):
             layers.append(layer)
     if not layers or len(layers) != len(model.layers) or torch.compiler.is_compiling():
@@ -97,7 +115,7 @@ def _prepare(model, args, kwargs):
     inputs = kwargs.get("inputs_embeds")
     if inputs is None:
         inputs = args[0] if args else kwargs.get("input_ids")
-    if inputs is None or not inputs.is_cuda:
+    if type(inputs) is not torch.Tensor or not inputs.is_cuda or inputs.device != model.device:
         return
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
         return
@@ -105,7 +123,7 @@ def _prepare(model, args, kwargs):
     budget = _budget(model.config, tokens, inputs.device)
     if budget <= 0:
         return
-    for layer, projections in _plan(layers, tokens, budget).items():
+    for layer, projections in _plan(layers, tokens, budget, inputs.device).items():
         for projection in projections:
             projection.forward = MethodType(_linear, projection)
         layer._gradient_checkpointing_func = _selective_checkpoint(layer._gradient_checkpointing_func, projections)
@@ -113,6 +131,13 @@ def _prepare(model, args, kwargs):
 
 def install_mlp_checkpoint(model: nn.Module) -> None:
     """Plan at decoder entry, after adapter injection and checkpoint enable, for each microbatch independently."""
+    device = getattr(model, "device", None)
+    if device is None or device.type != "cuda":
+        return
+    if any(type(p) is not nn.Parameter or p.device != device for p in model.parameters()):
+        return
+    if any(hasattr(m, "_hf_hook") for m in model.modules()):
+        return
     for module in model.modules():
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
             module.register_forward_pre_hook(_prepare, with_kwargs=True)

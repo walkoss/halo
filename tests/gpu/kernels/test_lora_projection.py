@@ -1,12 +1,15 @@
 """Compare rank-64 LoRA fusion with PEFT, including dropout RNG and checkpoint replay."""
 
 from functools import partial
+from types import MethodType
 
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
+from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
 
@@ -27,6 +30,44 @@ def _compare(layer, stock, x, fused):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+def _selective_replay(layer, stock, x):
+    base = layer.base_layer
+    params = (x, layer.lora_A["default"].weight, layer.lora_B["default"].weight)
+    initial = torch.cuda.get_rng_state()
+    expected = stock(x)
+    reference = torch.autograd.grad(expected.square().sum(), params)
+    final = torch.cuda.get_rng_state()
+    assert not torch.equal(initial, final) and reference[1].count_nonzero() > 0
+
+    class CountBase(TorchDispatchMode):
+        calls = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.mm.default and args[1].shape == (base.in_features, base.out_features):
+                self.calls += 1
+            return func(*args, **(kwargs or {}))
+
+    def forward(x):
+        y = layer(x)
+        assert type(y.grad_fn) is not type(expected.grad_fn)
+        # Saving y forces replay through the fused addition, not just the adapter input.
+        return y, y.square()
+
+    base.forward = MethodType(mlp_checkpoint._linear, base)
+    run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), [base])
+    torch.cuda.set_rng_state(initial)
+    with CountBase() as counter:
+        actual, squared = run(forward, x)
+        assert counter.calls == 1
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        loss = squared.sum()
+        for calls in (1, 2):
+            grads = torch.autograd.grad(loss, params, retain_graph=calls == 1)
+            assert counter.calls == calls  # Only the first replay has a cached base result.
+            assert torch.equal(final, torch.cuda.get_rng_state())
+            torch.testing.assert_close(grads, reference, atol=0, rtol=0)
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="lora_projection")
 def run(ctx):
     torch.manual_seed(42)
@@ -41,6 +82,8 @@ def run(ctx):
         x = torch.randn(2, 512, 256, device=ctx.device, dtype=torch.bfloat16, requires_grad=True)
         compare = partial(_compare, layer, stock)
         record_check(checks, f"width_{width}", partial(compare, x, True))
+        if width == 4096:
+            record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
             record_check(checks, "partial_tile", partial(compare, x[:, :13], False))
             with model.disable_adapter():

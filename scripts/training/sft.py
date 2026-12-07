@@ -76,6 +76,7 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.lora_projection import install_lora_projection
+from halo.models.mlp_checkpoint import install_mlp_checkpoint
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -537,6 +538,16 @@ def main():
     )
     if peft_config is not None and sft_config.world_size == 1 and model.config.model_type == "muse_glimmer":
         install_lora_projection(trainer.model)
+        if (
+            not is_vlm
+            and sft_config.n_gpu == 1
+            and not sft_config.activation_offloading
+            and not (sft_config.torch_compile or trainer.is_deepspeed_enabled or trainer.is_fsdp_enabled)
+            and args.gradient_checkpointing_plan == "off"
+            and sft_config.activation_checkpointing
+            and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
+        ):
+            install_mlp_checkpoint(trainer.model)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 
