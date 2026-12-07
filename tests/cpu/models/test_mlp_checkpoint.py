@@ -14,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 
 from halo.kernels import logprobs
 from halo.models import mlp_checkpoint
+from scripts.training import sft
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 pytestmark = pytest.mark.cpu
@@ -149,6 +150,31 @@ def test_attention_replay_preserves_dropout_and_adapter_gradients():
     # Each square base still runs its forward and input-gradient GEMMs, but not a second forward.
     assert (eager.calls, cached.calls) == (9, 6)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_sft_replay_requires_explicit_opt_in(monkeypatch):
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    decoder = model.model.language_model
+    original = [layer._gradient_checkpointing_func for layer in decoder.layers]
+    trainer = SimpleNamespace(model=model)
+    config = SimpleNamespace(activation_checkpointing=True, activation_checkpointing_kwargs=None)
+    calls = []
+    monkeypatch.setattr(sft, "install_mlp_checkpoint", lambda model, trainer: calls.append(model))
+    monkeypatch.delenv("HALO_MUSE_REPLAY", raising=False)
+    sft._install_muse_replay(trainer, config, "off")
+    monkeypatch.setenv("HALO_MUSE_REPLAY", "0")
+    sft._install_muse_replay(trainer, config, "off")
+    assert not calls and model.loss_function is mlp_checkpoint.ForCausalLMLoss
+    assert [layer._gradient_checkpointing_func for layer in decoder.layers] == original
+    monkeypatch.setenv("HALO_MUSE_REPLAY", "1")
+    sft._install_muse_replay(trainer, config, "auto")
+    config.activation_checkpointing_kwargs = {"use_reentrant": True}
+    sft._install_muse_replay(trainer, config, "off")
+    assert not calls
+    config.activation_checkpointing_kwargs = {"use_reentrant": False}
+    sft._install_muse_replay(trainer, config, "off")
+    assert calls == [model]
 
 
 def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):

@@ -123,6 +123,13 @@ def _activation(device):
         assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]
     assert not torch.equal(rng, actual[-1])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for cls in (type(decoder), type(decoder.layers[0]), type(decoder.layers[0].mlp)):
+        with patch.object(cls, "forward"), patch.object(mlp_checkpoint, "_budget") as budget:
+            mlp_checkpoint._prepare(decoder, (ids,), {})
+            budget.assert_not_called()
+            assert all(
+                layer._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for layer in decoder.layers
+            )
 
 
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_mlp_checkpoint")

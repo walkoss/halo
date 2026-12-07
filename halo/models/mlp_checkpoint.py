@@ -27,6 +27,9 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
+_DECODER_FORWARDS = tuple(
+    (cls, cls.forward) for cls in (MuseGlimmerTextModel, MuseGlimmerTextDecoderLayer, MuseGlimmerTextMLP)
+)
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 _CACHE_ORDER = (
     ("mlp", "down_proj"),
@@ -89,7 +92,7 @@ def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
     ):
         raise RuntimeError(
             "Muse logits or loss options changed after budgeting for compact CE; "
-            "use gradient_checkpointing_plan: auto to keep the native loss."
+            "unset HALO_MUSE_REPLAY before launching SFT to keep the native loss."
         )
     logps, mask = next_token_logprobs(logits, labels)
     # One class per row keeps the native NLL reduction and its backward scaling, even for an empty mask.
@@ -414,6 +417,8 @@ def _prepare(model, args, kwargs):
         ):
             layers.append(layer)
     if not layers or len(layers) != len(model.layers) or torch.compiler.is_compiling():
+        return
+    if any(cls.forward is not forward for cls, forward in _DECODER_FORWARDS):
         return
     inputs = kwargs.get("inputs_embeds")
     if inputs is None:

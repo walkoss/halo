@@ -62,6 +62,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -291,6 +292,16 @@ def _prepare_vlm_data(
         raise ValueError(f"Dataset at '{args.dataset}' is not a VLM preprocessed dataset.")
     collator = PreprocessedVLMDataCollator(tokenizer=tokenizer, max_length=sft_config.max_length)
     return ds["train"], ds["test"], None, collator
+
+
+def _install_muse_replay(trainer, sft_config, plan):
+    if (
+        env_flag("HALO_MUSE_REPLAY", default=False)
+        and plan == "off"
+        and sft_config.activation_checkpointing
+        and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
+    ):
+        install_mlp_checkpoint(trainer.model, trainer=trainer)
 
 
 def main():
@@ -546,12 +557,7 @@ def main():
         and not (sft_config.torch_compile or trainer.is_deepspeed_enabled or trainer.is_fsdp_enabled)
     ):
         install_lora_projection(trainer.model)
-        if (
-            args.gradient_checkpointing_plan == "off"
-            and sft_config.activation_checkpointing
-            and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
-        ):
-            install_mlp_checkpoint(trainer.model, trainer=trainer)
+        _install_muse_replay(trainer, sft_config, args.gradient_checkpointing_plan)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 
