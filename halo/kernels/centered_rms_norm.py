@@ -42,7 +42,7 @@ def _norm(X, W, DY, Out, Moment, eps, N: tl.constexpr, BLOCK: tl.constexpr):
 
 def _launch(x, weight, eps, moment, dy=None):
     n = x.shape[-1]
-    out = torch.empty_like(x)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     with torch.cuda.device(x.device):
         _norm[(x.numel() // n,)](
             x,
