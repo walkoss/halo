@@ -551,7 +551,7 @@ def main():
             and sft_config.activation_checkpointing
             and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
         ):
-            install_mlp_checkpoint(trainer.model)
+            install_mlp_checkpoint(trainer.model, trainer=trainer)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

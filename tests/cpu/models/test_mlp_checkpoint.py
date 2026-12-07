@@ -6,7 +6,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
-from peft import LoraConfig
+from peft import LoraConfig, get_peft_model
 from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -143,10 +143,42 @@ def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monk
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
     native = mlp_checkpoint._budget(config, 8, 0)
-    for batch, saved in [(1, 8), (2, 4)]:
-        plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch))
+    for batch, bf16, saved in [(1, False, 8), (1, True, 8), (2, False, 4), (2, True, 8)]:
+        plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch), bf16_metrics=bf16)
         assert mlp_checkpoint._budget(config, 8, 0, plan) == native + (8 * saved - 12) * 128
         assert plan.compact
+
+
+def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
+    outer = get_peft_model(model, LoraConfig(task_type="CAUSAL_LM", target_modules=["down_proj"]))
+
+    class Trainer:
+        args = SimpleNamespace(fp16=False)
+        accelerator = SimpleNamespace(native_amp=False)
+        model = model_wrapped = outer
+
+    trainer = Trainer()
+    mlp_checkpoint._install_compact_loss(model, trainer)
+    known = partial(mlp_checkpoint._has_bf16_metrics, model)
+    plans = []
+    model.model.language_model.register_forward_pre_hook(lambda *_: plans.append(mlp_checkpoint._loss_plan.get()))
+    ids = torch.arange(8).view(2, 4)
+    assert outer(input_ids=ids, labels=ids, use_cache=False).logits.dtype == torch.bfloat16
+    assert plans[-1].bf16_metrics
+    for owner, flag in [(trainer.args, "fp16"), (trainer.accelerator, "native_amp")]:
+        setattr(owner, flag, True)
+        assert not known()
+        setattr(owner, flag, False)
+    trainer.model_wrapped = nn.Sequential(outer)
+    assert not known()
+    trainer.model_wrapped = outer
+    outer.forward = partial(outer.forward)
+    assert not known()
+    del outer.forward
+    assert known()
+    del trainer
+    assert not known()
 
 
 def test_compact_loss_leaves_muse_logits_and_custom_loss_untouched():

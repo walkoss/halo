@@ -7,6 +7,8 @@ from types import MethodType
 from weakref import ref
 
 import torch
+from peft import PeftModel, PeftModelForCausalLM
+from peft.tuners.lora import LoraModel
 from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
@@ -30,6 +32,31 @@ class _LossPlan:
     decoder: nn.Module
     labels: torch.Tensor
     compact: bool = False
+    bf16_metrics: bool = False
+
+
+def _has_bf16_metrics(model):
+    # Accelerate prepares the outer PEFT forward after installation. Check the live stack.
+    trainer_ref = getattr(model, "_checkpoint_trainer", None)
+    trainer = trainer_ref() if trainer_ref is not None else None
+    if (
+        trainer is None
+        or trainer.args.fp16 is not False
+        or getattr(trainer.accelerator, "native_amp", None) is not False
+    ):
+        return False
+    outer = trainer.model_wrapped
+    return (
+        outer is trainer.model
+        and type(outer) in (PeftModel, PeftModelForCausalLM)
+        and type(outer.base_model) is LoraModel
+        and outer.base_model.model is model
+        and "forward" not in vars(outer)
+        and "forward" not in vars(outer.base_model)
+        and getattr(model.forward, "__func__", None) is _sft_forward
+        and not nn.modules.module._global_forward_hooks
+        and not any(m._forward_hooks for m in (outer, outer.base_model, model))
+    )
 
 
 def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
@@ -82,7 +109,9 @@ def _sft_forward(self, *args, **kwargs):
         and head.weight.device == labels.device
         and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
     ):
-        plan = _LossPlan(self.model.language_model, labels)
+        plan = _LossPlan(
+            self.model.language_model, labels, bf16_metrics=labels.size(0) > 1 and _has_bf16_metrics(self)
+        )
     token = _loss_plan.set(plan)
     try:
         return MuseGlimmerForConditionalGeneration.forward(self, *args, **kwargs)
@@ -90,7 +119,8 @@ def _sft_forward(self, *args, **kwargs):
         _loss_plan.reset(token)
 
 
-def _install_compact_loss(model):
+def _install_compact_loss(model, trainer=None):
+    model._checkpoint_trainer = ref(trainer) if trainer is not None else None
     if "forward" not in vars(model) and model.loss_function is ForCausalLMLoss:
         model.loss_function = _causal_loss
         model.forward = MethodType(_sft_forward, model)
@@ -141,8 +171,8 @@ def _budget(config, tokens, device, plan=None):
     contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
     if plan is not None and budget < contraction_weights:
         # bf16 logits + tanh and two bf16 gradient planes, or an fp32 metrics upcast.
-        # Batched shifted metrics may also flatten into a contiguous fp32 copy.
-        plane_bytes = 8 if plan.labels.size(0) == 1 else 12
+        # A batched shifted copy fits within the backward reserve unless metrics upcast.
+        plane_bytes = 8 if plan.labels.size(0) == 1 or plan.bf16_metrics else 12
         chunk = min(plan.labels.size(1), logit_chunk_rows(config.vocab_size))
         saved = config.vocab_size * ((16 - plane_bytes) * tokens - 12 * chunk)
         if saved > 0:
@@ -232,7 +262,7 @@ def _prepare(model, args, kwargs):
         layer._gradient_checkpointing_func = _selective_checkpoint(layer._gradient_checkpointing_func, projections)
 
 
-def install_mlp_checkpoint(model: nn.Module) -> None:
+def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
     """Plan at decoder entry, after adapter injection and checkpoint enable, for each microbatch independently."""
     device = getattr(model, "device", None)
     if device is None or device.type != "cuda":
@@ -243,6 +273,6 @@ def install_mlp_checkpoint(model: nn.Module) -> None:
         return
     for module in model.modules():
         if type(module) is MuseGlimmerForConditionalGeneration:
-            _install_compact_loss(module)
+            _install_compact_loss(module, trainer)
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
             module.register_forward_pre_hook(_prepare, with_kwargs=True)
