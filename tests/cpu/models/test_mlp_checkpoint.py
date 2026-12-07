@@ -76,8 +76,13 @@ def test_budget_accounts_for_free_allocator_blocks_and_growth_of_loss_buffers(mo
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 10000))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 8000)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 4000)
-    assert mlp_checkpoint._budget(config, 1, 0) == 2 * 8 * 32 * 2
+    assert mlp_checkpoint._budget(config, 1, 0) == 2 * (2 * 32 + 8) * 2
     assert mlp_checkpoint._budget(config, 2, 0) < 0
+    # With ample headroom the planner can save more activations than there are contraction weights.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (90000, 100000))
+    plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, 16))
+    assert mlp_checkpoint._budget(config, 16, 0, plan) == 2 * 16 * (2 * 32 + 8) * 2
+    assert not plan.compact
 
 
 def test_budget_prioritizes_contractions_and_reprices_longer_rows():

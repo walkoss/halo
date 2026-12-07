@@ -134,8 +134,11 @@ def _budget(config, tokens, device, plan=None):
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     # Reserve all decoder inputs and the unchunked loss (logits, log-softmax, and both gradients in fp32).
     working = tokens * (2 * config.hidden_size * config.num_hidden_layers + 4 * 4 * config.vocab_size)
-    contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
+    # Storing each gate, expansion and contraction once bounds the useful cache per microbatch.
+    projection_bytes = 2 * tokens * (2 * config.intermediate_size + config.hidden_size) * config.num_hidden_layers
     budget = available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION))
+    # Keep the loss policy independent of how many projections we choose to retain.
+    contraction_weights = 2 * config.hidden_size * config.intermediate_size * config.num_hidden_layers
     if plan is not None and budget < contraction_weights:
         # bf16 logits + tanh and two bf16 gradient planes, or an fp32 metrics upcast.
         # Batched shifted metrics may also flatten into a contiguous fp32 copy.
@@ -145,7 +148,7 @@ def _budget(config, tokens, device, plan=None):
         if saved > 0:
             plan.compact = True
             budget += saved
-    return min(contraction_weights, budget)
+    return min(projection_bytes, budget)
 
 
 def _plan(layers, tokens, budget, device):
