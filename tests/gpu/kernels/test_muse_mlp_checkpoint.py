@@ -11,6 +11,7 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.kernels import logprobs
 from halo.models import mlp_checkpoint
+from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
@@ -84,12 +85,49 @@ def _replay(device):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _activation(device):
+    base = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).to(device, torch.bfloat16)
+    targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
+    config = LoraConfig(r=64, lora_dropout=0.25, target_modules=targets, init_lora_weights=False)
+    model = get_peft_model(base, config, autocast_adapter_dtype=False).train()
+    install_lora_projection(model)
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    decoder = base.model.language_model
+    decoder.config._attn_implementation = "flash_attention_2"
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    ids = torch.randint(decoder.config.vocab_size, (2, 32), device=device)
+    rng = torch.cuda.get_rng_state(device)
+
+    def evaluate():
+        torch.cuda.set_rng_state(rng, device)
+        # Change boundaries with both graphs live, and backpropagate in forward order.
+        outputs = [model(input_ids=ids, labels=ids, use_cache=False) for _ in range(2)]
+        results = [(o.logits.detach(), o.loss.detach(), torch.autograd.grad(o.loss, params)) for o in outputs]
+        return results, torch.cuda.get_rng_state(device)
+
+    expected = evaluate()
+    mlp_checkpoint.install_mlp_checkpoint(base)
+    contractions = 2 * ids.numel() * decoder.config.hidden_size * len(decoder.layers)
+    with (
+        patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, contractions]),
+        patch.object(mlp_checkpoint, "_gated_activation", wraps=mlp_checkpoint._gated_activation) as activation,
+    ):
+        actual = evaluate()
+        assert activation.call_count == 2 * len(decoder.layers)
+    for layer in decoder.layers:
+        assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None
+        assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]
+    assert not torch.equal(rng, actual[-1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_mlp_checkpoint")
 def run(ctx):
     torch.manual_seed(47)
     checks = {}
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
+    record_check(checks, "activation_boundary", partial(_activation, ctx.device))
     return {"checks": checks}
 
 

@@ -1,4 +1,4 @@
-"""Selective checkpointing of frozen Muse Glimmer decoder projections on one device."""
+"""Memory-budgeted activation and projection checkpointing for Muse Glimmer on one device."""
 
 from collections import deque
 from contextvars import ContextVar
@@ -14,9 +14,13 @@ from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
+from transformers.activations import SiLUActivation
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
+    MuseGlimmerTextAttention,
+    MuseGlimmerTextDecoderLayer,
+    MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
 )
 
@@ -25,6 +29,7 @@ from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 
+_activation_pass = ContextVar("activation_pass", default=None)
 _projection_pass = ContextVar("projection_pass", default=None)
 _loss_plan = ContextVar("loss_plan", default=None)
 
@@ -183,9 +188,29 @@ def _linear(self, input):
     return result.view_as(out)
 
 
-def _selective_checkpoint(original, projections):
+def _gated_activation(act, gate, up):
+    return act(gate) * up
+
+
+def _mlp_forward(self, x):
+    state = _activation_pass.get()
+    if state is None or state[0] is not self:
+        return MuseGlimmerTextMLP.forward(self, x)
+    gate, up = self.gate_proj(x), self.up_proj(x)
+    if not (gate.requires_grad and up.requires_grad):
+        raise RuntimeError("Muse MLP expansions stopped training after planning activation checkpointing")
+    return self.down_proj(state[1](_gated_activation, self.act_fn, gate, up))
+
+
+def _selective_checkpoint(original, projections, *, activation=None):
     @wraps(original)
     def run(function, *args, **kwargs):
+        if (mlp := owner().activation) is not None:
+            token = _activation_pass.set((mlp, original))
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _activation_pass.reset(token)
         queues = {projection: deque() for projection in projections}
         passes = iter(((queues, False), (queues, True)))
 
@@ -200,7 +225,8 @@ def _selective_checkpoint(original, projections):
         return original(forward, *args, **kwargs)
 
     run.projection_checkpoint = original
-    run.projection_owner = ref(run)
+    run.projection_owner = owner = ref(run)
+    run.activation = activation
     run.projections = projections
     return run
 
@@ -269,6 +295,80 @@ def _plan(layers, tokens, budget, device):
     return selected
 
 
+def _activation_bytes(config, tokens):
+    """Retained bytes per layer beyond its input, before adapter rank buffers."""
+    h, i = config.hidden_size, config.intermediate_size
+    heads, kv = config.num_attention_heads, config.num_key_value_heads
+    q, k = config.head_dim * heads, config.head_dim * kv
+    # Four residual norms and Q/K norms, including eager fp32 inputs and inverse RMS.
+    norms = 4 * (4 * h + q + k + 4 + heads + kv)
+    # Q/K/V, attention output and sigmoid gate, layout/rotary copies, fp32 log-sum-exp.
+    attention = 2 * (6 * q + 4 * k) + 4 * heads
+    # Both expansions, residual stream, and seven independent A inputs with dropout masks.
+    mlp = 2 * (2 * i + h)
+    adapters = 3 * (5 * h + q + i)
+    return tokens * (norms + attention + mlp + adapters)
+
+
+def _can_checkpoint_activation(config, layers, tokens, budget):
+    hooks = nn.modules.module
+    if (
+        config._attn_implementation not in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+        or (torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16)
+    ):
+        return False
+    # Leave one additional layer for backward temporaries, on top of the device margin.
+    budget -= (len(layers) + 1) * _activation_bytes(config, tokens)
+    if budget <= 0:
+        return False
+    for layer in layers:
+        if type(layer) is not MuseGlimmerTextDecoderLayer or "forward" in vars(layer):
+            return False
+        attn, mlp = layer.self_attn, layer.mlp
+        if (
+            type(attn) is not MuseGlimmerTextAttention
+            or attn.config is not config
+            or attn.attention_dropout
+            or "forward" in vars(attn)
+            or type(attn.gate_proj) is not nn.Linear
+            or attn.gate_proj.weight.requires_grad
+            or type(mlp) is not MuseGlimmerTextMLP
+            or ("forward" in vars(mlp) and getattr(mlp.forward, "__func__", None) is not _mlp_forward)
+            or type(mlp.act_fn) is not SiLUActivation
+            or "forward" in vars(mlp.act_fn)
+        ):
+            return False
+        if any(
+            m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+            for m in layer.modules()
+        ):
+            return False
+        for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+            if (
+                type(proj) is not Linear
+                or proj.merged
+                or proj.disable_adapters
+                or proj.lora_variant
+                or proj.active_adapters != ["default"]
+                or "default" not in proj.lora_A
+                or type(proj.base_layer) is not nn.Linear
+                or proj.weight.requires_grad
+                or proj.weight.dtype != torch.bfloat16
+            ):
+                return False
+            a, b = proj.lora_A["default"], proj.lora_B["default"]
+            if not all(
+                type(p) is nn.Linear and p.weight.requires_grad and p.weight.dtype == torch.bfloat16 for p in (a, b)
+            ):
+                return False
+            budget -= 2 * tokens * a.out_features
+    return budget >= 0
+
+
 def _prepare(model, args, kwargs):
     if not model.training or not torch.is_grad_enabled():
         return
@@ -279,6 +379,7 @@ def _prepare(model, args, kwargs):
         if isinstance(owner, ref) and (installed := owner()) is not None:
             # functools.wraps copies attributes. Retire the old plan without removing someone else's wrapper.
             installed.projections.clear()
+            installed.activation = None
             if current is installed:
                 current = layer._gradient_checkpointing_func = installed.projection_checkpoint
         if (
@@ -310,6 +411,14 @@ def _prepare(model, args, kwargs):
         plan = None
     budget = _budget(model.config, tokens, inputs.device, plan)
     if budget <= 0:
+        return
+    if plan is not None and _can_checkpoint_activation(model.config, layers, tokens, budget):
+        for layer in layers:
+            if "forward" not in vars(layer.mlp):
+                layer.mlp.forward = MethodType(_mlp_forward, layer.mlp)
+            layer._gradient_checkpointing_func = _selective_checkpoint(
+                layer._gradient_checkpointing_func, [], activation=layer.mlp
+            )
         return
     for layer, projections in _plan(layers, tokens, budget, inputs.device).items():
         for projection in projections:

@@ -151,6 +151,51 @@ def test_attention_replay_preserves_dropout_and_adapter_gradients():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):
+    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16()
+    targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
+    config = LoraConfig(r=4, lora_dropout=0.25, target_modules=targets, init_lora_weights=False)
+    get_peft_model(base, config, autocast_adapter_dtype=False).train()
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    layer = base.model.language_model.layers[0]
+    mlp = layer.mlp
+    tokens = 7
+    budget = 2 * mlp_checkpoint._activation_bytes(layer.config, tokens) + 2 * tokens * 7 * config.r
+    fits = partial(mlp_checkpoint._can_checkpoint_activation, layer.config, [layer], tokens)
+    with monkeypatch.context() as patch:
+        patch.setattr(layer.config, "_attn_implementation", "sdpa")
+        assert not fits(budget)
+        patch.setattr(layer.config, "_attn_implementation", "flash_attention_3")
+        assert fits(budget) and not fits(budget - 1)
+        with mlp.act_fn.register_forward_hook(lambda *args: None):
+            assert not fits(budget)
+
+    x = torch.randn(1, tokens, layer.config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    params = [p for p in layer.parameters() if p.requires_grad]
+    rng = torch.get_rng_state()
+
+    def evaluate():
+        torch.set_rng_state(rng)
+        out = layer(x)
+        grads = torch.autograd.grad(out.sum(), (x, *params))
+        return out, grads, torch.get_rng_state()
+
+    expected = evaluate()
+    mlp.forward = MethodType(mlp_checkpoint._mlp_forward, mlp)
+    layer._gradient_checkpointing_func = mlp_checkpoint._selective_checkpoint(
+        layer._gradient_checkpointing_func, [], activation=mlp
+    )
+    calls = []
+    with (
+        mlp.act_fn.register_forward_pre_hook(lambda *args: calls.append("silu")),
+        mlp.gate_proj.lora_dropout["default"].register_forward_pre_hook(lambda *args: calls.append("dropout")),
+    ):
+        actual = evaluate()
+    assert layer.gradient_checkpointing and calls == ["dropout", "silu", "silu"]
+    assert not torch.equal(rng, actual[-1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_attention_plan_spends_only_remaining_budget_and_skips_unsafe_bases():
     layer = nn.Module()
     layer.mlp = nn.Module()
