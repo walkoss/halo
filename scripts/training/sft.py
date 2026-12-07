@@ -294,9 +294,11 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
-def _install_muse_replay(trainer, sft_config, plan):
+def _install_dense_replay(trainer, sft_config, plan):
+    qwen = trainer.model.config.model_type == "qwen3"
+    enabled = env_flag("HALO_QWEN3_REPLAY", default=False) if qwen else env_flag("HALO_MUSE_REPLAY", default=False)
     if (
-        env_flag("HALO_MUSE_REPLAY", default=False)
+        enabled
         and plan == "off"
         and sft_config.activation_checkpointing
         and sft_config.activation_checkpointing_kwargs in (None, {"use_reentrant": False})
@@ -549,15 +551,16 @@ def main():
     )
     if (
         peft_config is not None
-        and model.config.model_type == "muse_glimmer"
+        and model.config.model_type in ("muse_glimmer", "qwen3")
         and not is_vlm
         and sft_config.world_size == 1
         and sft_config.n_gpu == 1
         and not sft_config.activation_offloading
         and not (sft_config.torch_compile or trainer.is_deepspeed_enabled or trainer.is_fsdp_enabled)
     ):
-        install_lora_projection(trainer.model)
-        _install_muse_replay(trainer, sft_config, args.gradient_checkpointing_plan)
+        if model.config.model_type == "muse_glimmer":
+            install_lora_projection(trainer.model)
+        _install_dense_replay(trainer, sft_config, args.gradient_checkpointing_plan)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

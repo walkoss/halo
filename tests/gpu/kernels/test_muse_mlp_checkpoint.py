@@ -1,9 +1,11 @@
-"""CUDA loss and selective checkpoint replay against stock Muse Glimmer autograd."""
+"""CUDA loss and selective checkpoint replay against native dense LoRA autograd."""
 
 from functools import partial
+from types import MethodType
 from unittest.mock import patch
 
 import torch
+from liger_kernel.transformers import swiglu
 from peft import LoraConfig, get_peft_model
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -13,7 +15,7 @@ from halo.kernels import logprobs
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 
 def _compact_loss(device):
@@ -132,6 +134,39 @@ def _activation(device):
             )
 
 
+def _qwen_activation(device):
+    base = tiny_family_model(TINY_DENSE_FAMILY)
+    layers = base.model.layers
+    # Exercise both upstream Liger installation forms alongside unpatched SiLU.
+    layers[0].mlp = swiglu.LigerSwiGLUMLP(base.config)
+    layers[1].mlp.forward = MethodType(swiglu.LigerSwiGLUMLP.forward, layers[1].mlp)
+    config = LoraConfig(task_type="CAUSAL_LM", target_modules="all-linear", r=4, init_lora_weights=False)
+    model = get_peft_model(base, config).to(device, torch.bfloat16).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    base.config._attn_implementation = "flash_attention_2"
+    ids = torch.arange(32, device=device)[None]
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def evaluate():
+        out = model(input_ids=ids, labels=ids, use_cache=False)
+        return out.logits.detach(), out.loss.detach(), torch.autograd.grad(out.loss, params)
+
+    expected = evaluate()
+    assert all(g.count_nonzero() for g in expected[-1])
+    forward, loss = base.forward, base.loss_function
+    mlp_checkpoint.install_mlp_checkpoint(model)
+    assert base.forward == forward and base.loss_function is loss
+    with (
+        patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, 0]),
+        patch.object(mlp_checkpoint, "_liger_activation", wraps=mlp_checkpoint._liger_activation) as fused,
+        patch.object(mlp_checkpoint, "_gated_activation", wraps=mlp_checkpoint._gated_activation) as native,
+    ):
+        torch.testing.assert_close(evaluate(), expected, rtol=0, atol=0)
+        assert fused.call_count == 4 and native.call_count == 2 * (len(layers) - 2)
+        torch.testing.assert_close(evaluate(), expected, rtol=0, atol=0)
+        assert all(layer._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for layer in layers)
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_mlp_checkpoint")
 def run(ctx):
     torch.manual_seed(47)
@@ -139,6 +174,7 @@ def run(ctx):
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
     record_check(checks, "activation_boundary", partial(_activation, ctx.device))
+    record_check(checks, "qwen_activation", partial(_qwen_activation, ctx.device))
     return {"checks": checks}
 
 

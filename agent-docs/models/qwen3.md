@@ -34,6 +34,12 @@ The full fine-tune trains without gradient checkpointing. Each micro-batch, two 
 
 The per-method canonical examples (DPO, SMPO, KTO, reward, classification, distillation, GRPO task configs) are built on Qwen3.5/3.6 and listed on [Qwen3.5 / Qwen3.6](qwen3_5.md).
 
+### Activation checkpoints for dense LoRA SFT
+
+Set `HALO_QWEN3_REPLAY=1` with `gradient_checkpointing: true`, `gradient_checkpointing_kwargs: {use_reentrant: false}` and `gradient_checkpointing_plan: off`. This requires one CUDA device, bf16 weights and ordinary bf16 LoRA on all seven attention and MLP projections, FlashAttention without attention dropout, and no offloading, compilation or distributed wrapping.
+
+Each microbatch uses available memory to move checkpoints from whole layers to their gated MLP activations, starting at the last layer. Selected layers replay the installed Liger SwiGLU or native SiLU product without rerunning attention or projections. Other layers keep their original checkpoints. The budget estimates headroom, not a guarantee of fit. Loss and norms are unchanged.
+
 ## Qwen3 MoE
 
 `EPQwen3MoELayer` (`halo/distributed/expert_parallel/families/qwen3.py`) replaces `Qwen3MoeSparseMoeBlock`.

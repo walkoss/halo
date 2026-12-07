@@ -1,4 +1,4 @@
-"""Memory-budgeted activation and projection checkpointing for Muse Glimmer on one device."""
+"""Memory-budgeted decoder checkpoints for dense LoRA on one device."""
 
 from collections import deque
 from contextvars import ContextVar
@@ -8,6 +8,7 @@ from types import MethodType
 from weakref import ref
 
 import torch
+from liger_kernel.transformers import swiglu
 from peft import PeftModel, PeftModelForCausalLM
 from peft.tuners.lora import LoraModel
 from peft.tuners.lora.layer import Linear
@@ -23,12 +24,22 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
 )
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3Attention,
+    Qwen3DecoderLayer,
+    Qwen3ForCausalLM,
+    Qwen3MLP,
+    Qwen3Model,
+)
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
 _DECODER_FORWARDS = tuple(
     (cls, cls.forward) for cls in (MuseGlimmerTextModel, MuseGlimmerTextDecoderLayer, MuseGlimmerTextMLP)
+)
+_QWEN_FORWARDS = tuple(
+    (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
 )
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 _CACHE_ORDER = (
@@ -203,13 +214,23 @@ def _gated_activation(act, gate, up):
     return act(gate) * up
 
 
+def _liger_activation(gate, up):
+    # Liger overwrites both inputs during backward. Keep checkpoint inputs intact for a retained graph.
+    if _activation_pass.get() is None:
+        gate, up = gate.clone(), up.clone()
+    return swiglu._swiglu_dispatch(gate, up)
+
+
 def _mlp_forward(self, x):
     state = _activation_pass.get()
+    native = getattr(self, "_checkpoint_mlp_forward", type(self).forward)
     if state is None or state[0] is not self:
-        return MuseGlimmerTextMLP.forward(self, x)
+        return native(self, x)
     gate, up = self.gate_proj(x), self.up_proj(x)
     if not (gate.requires_grad and up.requires_grad):
-        raise RuntimeError("Muse MLP expansions stopped training after planning activation checkpointing")
+        raise RuntimeError("MLP expansions stopped training after planning activation checkpointing")
+    if native is swiglu.LigerSwiGLUMLP.forward:
+        return self.down_proj(state[1](_liger_activation, gate, up))
     return self.down_proj(state[1](_gated_activation, self.act_fn, gate, up))
 
 
@@ -325,22 +346,27 @@ def _activation_costs(config, layers, tokens, retained):
         or (torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16)
     ):
         return None
+    qwen = config.model_type == "qwen3"
     costs = dict.fromkeys(layers, retained)
     for layer in layers:
-        if type(layer) is not MuseGlimmerTextDecoderLayer or "forward" in vars(layer):
+        if type(layer) is not (Qwen3DecoderLayer if qwen else MuseGlimmerTextDecoderLayer) or "forward" in vars(layer):
             return None
         attn, mlp = layer.self_attn, layer.mlp
         if (
-            type(attn) is not MuseGlimmerTextAttention
+            type(attn) is not (Qwen3Attention if qwen else MuseGlimmerTextAttention)
             or attn.config is not config
             or attn.attention_dropout
             or "forward" in vars(attn)
-            or type(attn.gate_proj) is not nn.Linear
-            or attn.gate_proj.weight.requires_grad
-            or type(mlp) is not MuseGlimmerTextMLP
-            or ("forward" in vars(mlp) and getattr(mlp.forward, "__func__", None) is not _mlp_forward)
-            or type(mlp.act_fn) is not SiLUActivation
-            or "forward" in vars(mlp.act_fn)
+            or (not qwen and (type(attn.gate_proj) is not nn.Linear or attn.gate_proj.weight.requires_grad))
+            or type(mlp) not in ((Qwen3MLP, swiglu.LigerSwiGLUMLP) if qwen else (MuseGlimmerTextMLP,))
+            or getattr(mlp.forward, "__self__", None) is not mlp
+        ):
+            return None
+        native = mlp.forward.__func__
+        if native is _mlp_forward:
+            native = getattr(mlp, "_checkpoint_mlp_forward", type(mlp).forward)
+        if not (qwen and native is swiglu.LigerSwiGLUMLP.forward) and (
+            native is not type(mlp).forward or type(mlp.act_fn) is not SiLUActivation or "forward" in vars(mlp.act_fn)
         ):
             return None
         if any(
@@ -374,24 +400,26 @@ def _checkpoint_plan(config, layers, tokens, budget, device):
     retained = _activation_bytes(config, tokens)
     # Full caches: down/O, gate/up and attention Q/gate. Reserve an extra layer for backward.
     cache = 4 * tokens * (config.hidden_size + config.intermediate_size + config.head_dim * config.num_attention_heads)
-    if budget < 2 * retained + (len(layers) - 1) * cache:
-        return [], _plan(layers, tokens, budget, device)
+    qwen = config.model_type == "qwen3"
+    if budget < 2 * retained + (0 if qwen else (len(layers) - 1) * cache):
+        return [], {} if qwen else _plan(layers, tokens, budget, device)
     costs = _activation_costs(config, layers, tokens, retained)
     if costs and retained + sum(costs.values()) <= budget:
         return layers, {}
 
-    selected = _plan(layers, tokens, budget, device)
-    if not costs or any(len(selected.get(layer, ())) != len(_CACHE_ORDER) for layer in layers):
+    # Qwen keeps whole-layer checkpoints where the activation boundary does not fit.
+    selected = {} if qwen else _plan(layers, tokens, budget, device)
+    if not costs or (not qwen and any(len(selected.get(layer, ())) != len(_CACHE_ORDER) for layer in layers)):
         return [], selected
-    cached = {layer: 2 * tokens * sum(p.out_features for p in selected[layer]) for layer in layers}
+    cached = {layer: 2 * tokens * sum(p.out_features for p in projections) for layer, projections in selected.items()}
     surplus = budget - retained - sum(cached.values())
     activations = []
     for layer in reversed(layers):
-        extra = costs[layer] - cached[layer]
+        extra = costs[layer] - cached.get(layer, 0)
         if extra <= surplus:
             surplus -= extra
             activations.append(layer)
-            del selected[layer]
+            selected.pop(layer, None)
     return activations, selected
 
 
@@ -418,7 +446,10 @@ def _prepare(model, args, kwargs):
             layers.append(layer)
     if not layers or len(layers) != len(model.layers) or torch.compiler.is_compiling():
         return
-    if any(cls.forward is not forward for cls, forward in _DECODER_FORWARDS):
+    qwen = type(model) is Qwen3Model
+    if qwen and ("forward" in vars(model) or model.config.model_type != "qwen3"):
+        return
+    if any(cls.forward is not forward for cls, forward in (_QWEN_FORWARDS if qwen else _DECODER_FORWARDS)):
         return
     inputs = kwargs.get("inputs_embeds")
     if inputs is None:
@@ -440,12 +471,14 @@ def _prepare(model, args, kwargs):
     budget = _budget(model.config, tokens, inputs.device, plan)
     if budget <= 0:
         return
-    if plan is None:
+    if plan is None and not qwen:
         selected = _plan(layers, tokens, budget, inputs.device)
     else:
         activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device)
         for layer in activations:
-            if "forward" not in vars(layer.mlp):
+            if layer.mlp.forward.__func__ is not _mlp_forward:
+                if "forward" in vars(layer.mlp):
+                    layer.mlp._checkpoint_mlp_forward = layer.mlp.forward.__func__
                 layer.mlp.forward = MethodType(_mlp_forward, layer.mlp)
             layer._gradient_checkpointing_func = _selective_checkpoint(
                 layer._gradient_checkpointing_func, [], activation=layer.mlp
@@ -465,6 +498,17 @@ def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
     if any(type(p) is not nn.Parameter or p.device != device for p in model.parameters()):
         return
     if any(hasattr(m, "_hf_hook") for m in model.modules()):
+        return
+    if model.config.model_type == "qwen3":
+        if (
+            type(model) in (PeftModel, PeftModelForCausalLM)
+            and type(model.base_model) is LoraModel
+            and type(base := model.base_model.model) is Qwen3ForCausalLM
+            and type(base.model) is Qwen3Model
+            and all(p.dtype == torch.bfloat16 for p in model.parameters())
+            and _prepare not in base.model._forward_pre_hooks.values()
+        ):
+            base.model.register_forward_pre_hook(_prepare, with_kwargs=True)
         return
     for module in model.modules():
         if type(module) is MuseGlimmerForConditionalGeneration:

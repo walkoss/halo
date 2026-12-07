@@ -152,29 +152,47 @@ def test_attention_replay_preserves_dropout_and_adapter_gradients():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_sft_replay_requires_explicit_opt_in(monkeypatch):
-    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+@pytest.mark.parametrize("family,flag", [("muse_glimmer", "HALO_MUSE_REPLAY"), ("qwen3", "HALO_QWEN3_REPLAY")])
+def test_sft_replay_requires_explicit_opt_in(monkeypatch, family, flag):
+    model = tiny_family_model(TINY_DENSE_FAMILIES[family])
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    decoder = model.model.language_model
+    decoder = model.model if family == "qwen3" else model.model.language_model
     original = [layer._gradient_checkpointing_func for layer in decoder.layers]
     trainer = SimpleNamespace(model=model)
     config = SimpleNamespace(activation_checkpointing=True, activation_checkpointing_kwargs=None)
     calls = []
     monkeypatch.setattr(sft, "install_mlp_checkpoint", lambda model, trainer: calls.append(model))
-    monkeypatch.delenv("HALO_MUSE_REPLAY", raising=False)
-    sft._install_muse_replay(trainer, config, "off")
-    monkeypatch.setenv("HALO_MUSE_REPLAY", "0")
-    sft._install_muse_replay(trainer, config, "off")
+    monkeypatch.setenv("HALO_MUSE_REPLAY" if family == "qwen3" else "HALO_QWEN3_REPLAY", "1")
+    monkeypatch.delenv(flag, raising=False)
+    sft._install_dense_replay(trainer, config, "off")
+    monkeypatch.setenv(flag, "0")
+    sft._install_dense_replay(trainer, config, "off")
     assert not calls and model.loss_function is mlp_checkpoint.ForCausalLMLoss
     assert [layer._gradient_checkpointing_func for layer in decoder.layers] == original
-    monkeypatch.setenv("HALO_MUSE_REPLAY", "1")
-    sft._install_muse_replay(trainer, config, "auto")
+    monkeypatch.setenv(flag, "1")
+    sft._install_dense_replay(trainer, config, "auto")
     config.activation_checkpointing_kwargs = {"use_reentrant": True}
-    sft._install_muse_replay(trainer, config, "off")
+    sft._install_dense_replay(trainer, config, "off")
     assert not calls
     config.activation_checkpointing_kwargs = {"use_reentrant": False}
-    sft._install_muse_replay(trainer, config, "off")
+    sft._install_dense_replay(trainer, config, "off")
     assert calls == [model]
+
+
+def test_qwen3_budget_selects_only_eligible_activation_boundaries(monkeypatch):
+    base = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"]).bfloat16()
+    model = get_peft_model(base, LoraConfig(r=4, target_modules="all-linear"), autocast_adapter_dtype=False)
+    layers = list(base.model.layers)
+    tokens = 7
+    first = 2 * mlp_checkpoint._activation_bytes(base.config, tokens) + 2 * tokens * 7 * 4
+    plan = partial(mlp_checkpoint._checkpoint_plan, base.config, layers, tokens, device=base.device)
+    monkeypatch.setattr(base.config, "_attn_implementation", "flash_attention_2")
+    assert plan(first - 1) == ([], {})
+    assert plan(first) == ([layers[-1]], {})
+    with model.disable_adapter():
+        assert plan(first) == ([], {})
+    monkeypatch.setattr(layers[0].mlp, "forward", lambda x: x)
+    assert plan(first) == ([], {})
 
 
 def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):
