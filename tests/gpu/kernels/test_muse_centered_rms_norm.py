@@ -52,13 +52,27 @@ def _compare_rotary(device, stock, batches, trainable):
     inputs = (q, k, cos, sin) if trainable else (q, k)
     for x in inputs:
         x.requires_grad_()
-    dy = torch.randn_like(q), torch.randn_like(k).contiguous()
+    dq = torch.randn_like(q)
+    if batches == 1:
+        sliced = dq.new_empty(dq.numel() + 1)[1:].view(2, 17, 32, 128).transpose(1, 2)
+        dq = torch._neg_view(sliced.copy_(dq))
+    dy = dq, torch.randn_like(k).contiguous()
     expected = stock(q, k, cos, sin)
     reference = torch.autograd.grad(expected, inputs, dy)
     actual = modeling_muse_glimmer.apply_rotary_pos_emb(q, k, cos, sin)
     for got, want in zip(actual, expected, strict=True):
         assert (type(got.grad_fn) is type(want.grad_fn)) == trainable
         torch.testing.assert_close(got, want, rtol=0, atol=0, check_stride=True)
+    if not trainable:
+        for i in range(2):
+            grads = torch.autograd.grad(actual[i], inputs, dy[i], retain_graph=True, allow_unused=True)
+            assert grads[1 - i] is None
+            torch.testing.assert_close(grads[i], reference[i], rtol=0, atol=0)
+        vectors = tuple(t.detach().requires_grad_() for t in dy)
+        first = torch.autograd.grad(actual, inputs, vectors, create_graph=True)
+        torch.testing.assert_close(torch.autograd.grad(first, vectors, inputs), expected, rtol=0, atol=0)
+        frozen, live = modeling_muse_glimmer.apply_rotary_pos_emb(q.detach(), k, cos, sin)
+        assert not frozen.requires_grad and live.requires_grad
     torch.testing.assert_close(torch.autograd.grad(actual, inputs, dy), reference, rtol=0, atol=0)
 
 
@@ -98,7 +112,7 @@ def run(ctx):
     x = torch.randn(2, 17, 128, device=ctx.device, dtype=torch.bfloat16)
     with patch.object(Rotary, "apply", wraps=Rotary.apply) as rotate:
         attn(x, position_embeddings=(x.cos(), x.sin()))
-        assert rotate.call_count == 2
+        rotate.assert_called_once()
     for heads in (32, 2):
         rows = torch.randn(2, 17, heads, 128, device=ctx.device, dtype=torch.bfloat16)
         x = rows.transpose(1, 2)

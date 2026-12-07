@@ -43,12 +43,12 @@ def _rotary(q, k, cos, sin, unsqueeze_dim=1):
         and cos.shape[1:] == q.shape[2:]
         and cos.size(0) in (1, q.size(0))
         and not (cos.requires_grad or sin.requires_grad)
-        and (q.device, q.size(1)) in _warmed_rotations
-        and (k.device, k.size(1)) in _warmed_rotations
+        and q.requires_grad == k.requires_grad
+        and (q.device, q.size(1), k.size(1)) in _warmed_rotations
     ):
         rows = q.transpose(1, 2), k.transpose(1, 2)
         if all(_supports_fusion(t) for t in (*rows, cos, sin)):
-            return tuple(Rotary.apply(x, cos, sin).transpose(1, 2) for x in rows)
+            return tuple(x.transpose(1, 2) for x in Rotary.apply(*rows, cos, sin))
     return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim)
 
 
@@ -59,14 +59,15 @@ def _patch_rotary(attention):
         _rotary,
     ):
         return
-    for heads in (attention.config.num_attention_heads, attention.config.num_key_value_heads):
-        key = weight.device, heads
-        if key in _warmed_rotations or not 0 < heads <= 32 or heads & (heads - 1):
-            continue
+    heads = attention.config.num_attention_heads, attention.config.num_key_value_heads
+    if any(h not in (1, 2, 4, 8, 16, 32) for h in heads):
+        return
+    key = weight.device, *heads
+    if key not in _warmed_rotations:
         with torch.inference_mode(False), torch.enable_grad():
-            x = weight.new_zeros((1, 2, heads, 128), requires_grad=True)
+            q, k = (weight.new_zeros((1, 2, h, 128), requires_grad=True) for h in heads)
             table = weight.new_zeros((1, 2, 128))
-            Rotary.apply(x, table, table).backward(x.detach())
+            torch.autograd.backward(Rotary.apply(q, k, table, table), (q.detach(), k.detach()))
         _warmed_rotations.add(key)
     modeling_muse_glimmer.apply_rotary_pos_emb = _rotary
 
