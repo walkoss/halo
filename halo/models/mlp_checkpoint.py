@@ -1,5 +1,6 @@
 """Selective checkpointing of frozen Muse Glimmer MLP projections on one device."""
 
+from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
@@ -11,7 +12,8 @@ from peft import PeftModel, PeftModelForCausalLM
 from peft.tuners.lora import LoraModel
 from peft.tuners.lora.layer import Linear
 from torch import nn
-from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import checkpoint
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
@@ -23,7 +25,7 @@ from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 
-_projection_modes = ContextVar("projection_modes", default=None)
+_projection_pass = ContextVar("projection_pass", default=None)
 _loss_plan = ContextVar("loss_plan", default=None)
 
 
@@ -126,30 +128,73 @@ def _install_compact_loss(model, trainer=None):
         model.forward = MethodType(_sft_forward, model)
 
 
+class _ProjectionReplay(TorchDispatchMode):
+    def __init__(self, matrix):
+        super().__init__()
+        self.matrix = matrix
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.mm.default:
+            return self.matrix
+        return func(*args, **(kwargs or {}))
+
+
 def _linear(self, input):
-    modes = _projection_modes.get()
-    if modes is None or self not in modes:
+    state = _projection_pass.get()
+    if state is None or (queue := state[0].get(self)) is None:
         return nn.Linear.forward(self, input)
-    # Restrict dispatch to the base projection, not the adapter or the rest of the decoder.
-    with modes[self]:
+    weight = self.weight
+    device_type = weight.device.type
+    supported = (
+        type(input) is torch.Tensor
+        and input.ndim in (2, 3)
+        and input.is_contiguous()
+        and input.dtype == weight.dtype
+        and input.device == weight.device
+        and self.bias is None
+        and not weight.requires_grad
+        and torch.is_grad_enabled()
+        and (not torch.is_autocast_enabled(device_type) or torch.get_autocast_dtype(device_type) == input.dtype)
+    )
+    if not state[1]:
+        out = nn.Linear.forward(self, input)
+        queue.append((out.detach(), out._version, weight, weight._version) if supported else None)
+        return out
+    if not queue:
+        raise RuntimeError("Unexpected extra projection during checkpoint replay")
+    entry = queue.popleft()
+    if entry is None:
         return nn.Linear.forward(self, input)
+    out, version, saved_weight, weight_version = entry
+    if out._version != version or weight is not saved_weight or weight._version != weight_version:
+        raise RuntimeError("Cached projection or frozen weight mutated before checkpoint replay")
+    if (
+        not supported
+        or input.shape != (*out.shape[:-1], weight.size(1))
+        or input.dtype != out.dtype
+        or input.device != out.device
+    ):
+        raise RuntimeError("Projection input changed before checkpoint replay")
+    # Intercept below autograd so mm still saves the transposed weight for the original backward.
+    rows, wt = input.flatten(0, -2), weight.T
+    with _ProjectionReplay(out.flatten(0, -2)):
+        result = torch.mm(rows, wt)
+    return result.view_as(out)
 
 
 def _selective_checkpoint(original, projections):
     @wraps(original)
     def run(function, *args, **kwargs):
-        save, replay = {}, {}
-        for projection in projections:
-            save[projection], replay[projection] = create_selective_checkpoint_contexts([torch.ops.aten.mm.default])
-        passes = iter((save, replay))
+        queues = {projection: deque() for projection in projections}
+        passes = iter(((queues, False), (queues, True)))
 
         def forward(*inputs, **options):
             # A second backward on a retained graph has already consumed the cache.
-            token = _projection_modes.set(next(passes, None))
+            token = _projection_pass.set(next(passes, None))
             try:
                 return function(*inputs, **options)
             finally:
-                _projection_modes.reset(token)
+                _projection_pass.reset(token)
 
         return original(forward, *args, **kwargs)
 

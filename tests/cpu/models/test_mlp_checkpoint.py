@@ -30,7 +30,8 @@ class _Count(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def test_projection_replay_with_two_live_checkpoints():
+@pytest.mark.parametrize("cast", [False, True])
+def test_projection_replay_with_two_live_checkpoints(cast):
     torch.manual_seed(47)
     base = nn.Linear(32, 8, bias=False).requires_grad_(False)
     adapter = nn.Sequential(nn.Linear(32, 2, bias=False), nn.Linear(2, 8, bias=False))
@@ -41,7 +42,8 @@ def test_projection_replay_with_two_live_checkpoints():
         return (base(x) + adapter(x)).square()
 
     def evaluate(run):
-        out = run(layer, x) + run(layer, -x)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=cast):
+            out = run(layer, x) + run(layer, -x)
         return (out, *torch.autograd.grad(out.sum(), (x, *adapter.parameters())))
 
     with _Count() as eager:
@@ -49,8 +51,41 @@ def test_projection_replay_with_two_live_checkpoints():
     base.forward = MethodType(mlp_checkpoint._linear, base)
     with _Count() as cached:
         actual = evaluate(mlp_checkpoint._selective_checkpoint(original, [base]))
-    assert (eager.calls, cached.calls) == (4, 2)
+    assert (eager.calls, cached.calls) == (4, 4 if cast else 2)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_repeated_projection_with_fallback_and_retained_graph():
+    base = nn.Linear(32, 8, bias=False).requires_grad_(False)
+    x = torch.randn(5, 32, requires_grad=True)
+
+    def layer(x):
+        strided = x.T.contiguous().T
+        return (base(x) * base(strided) + base(-x).sin()).square()
+
+    expected = layer(x)
+    grad = torch.autograd.grad(expected.sum(), x)[0]
+    base.forward = MethodType(mlp_checkpoint._linear, base)
+    run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), [base])
+    with _Count() as count:
+        actual = run(layer, x)
+        first = torch.autograd.grad(actual.sum(), x, retain_graph=True)[0]
+        assert count.calls == 4  # Three forwards, then only the strided input recomputes.
+        second = torch.autograd.grad(actual.sum(), x)[0]
+        assert count.calls == 7
+    torch.testing.assert_close((actual, first, second), (expected, grad, grad), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mutate_weight", [False, True])
+def test_replay_rejects_mutation(mutate_weight):
+    base = nn.Linear(32, 8, bias=False).requires_grad_(False)
+    base.forward = MethodType(mlp_checkpoint._linear, base)
+    run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), [base])
+    out = run(base, torch.randn(5, 32, requires_grad=True))
+    with torch.no_grad():
+        (base.weight if mutate_weight else out).add_(1)
+    with pytest.raises(RuntimeError, match="mutated before checkpoint replay"):
+        out.sum().backward()
 
 
 def test_prepare_preserves_a_wrapper_that_copied_checkpoint_attributes():
