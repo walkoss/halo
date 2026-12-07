@@ -221,8 +221,10 @@ def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):
         assert plan(full - 1) == (layers[:0:-1], {layer: caches[layer]})
         assert plan(first) == ([layers[-1]], {m: caches[m] for m in layers[:-1]})
         assert plan(first - 1) == ([], caches)
+        decoder = base.model.language_model
+        assert not mlp_checkpoint._has_replay_hooks(decoder)
         with mlp.act_fn.register_forward_hook(lambda *args: None):
-            assert plan(first) == ([], caches)
+            assert mlp_checkpoint._has_replay_hooks(decoder)
 
     x = torch.randn(1, tokens, layer.config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
     params = [p for p in layer.parameters() if p.requires_grad]

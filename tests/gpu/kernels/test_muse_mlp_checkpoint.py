@@ -1,12 +1,14 @@
 """CUDA loss and selective checkpoint replay against native dense LoRA autograd."""
 
+from copy import deepcopy
 from functools import partial
+from tempfile import TemporaryDirectory
 from types import MethodType
 from unittest.mock import patch
 
 import torch
 from liger_kernel.transformers import swiglu
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
@@ -86,6 +88,18 @@ def _replay(device):
     assert cached_calls == [11, 71, 71]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def upcast_head(module, inputs, output):
+        return output.float() if module is base.lm_head else None
+
+    with (
+        torch.nn.modules.module.register_module_forward_hook(upcast_head),
+        patch.object(mlp_checkpoint, "_budget") as budget,
+    ):
+        out = model(input_ids=batches[-1], labels=batches[-1], use_cache=False)
+        assert out.logits.dtype == torch.float32
+        budget.assert_not_called()
+        assert all(layer._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for layer in decoder.layers)
+
 
 def _activation(device):
     base = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).to(device, torch.bfloat16)
@@ -125,7 +139,12 @@ def _activation(device):
         assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]
     assert not torch.equal(rng, actual[-1])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    for cls in (type(decoder), type(decoder.layers[0]), type(decoder.layers[0].mlp)):
+    layer = decoder.layers[0]
+    with layer.mlp.act_fn.register_forward_hook(lambda *args: None), patch.object(mlp_checkpoint, "_budget") as budget:
+        mlp_checkpoint._prepare(decoder, (ids,), {})
+        budget.assert_not_called()
+        assert all(m._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for m in decoder.layers)
+    for cls in (type(decoder), type(layer), type(layer.self_attn), type(layer.mlp)):
         with patch.object(cls, "forward"), patch.object(mlp_checkpoint, "_budget") as budget:
             mlp_checkpoint._prepare(decoder, (ids,), {})
             budget.assert_not_called()
@@ -140,6 +159,7 @@ def _qwen_activation(device):
     # Exercise both upstream Liger installation forms alongside unpatched SiLU.
     layers[0].mlp = swiglu.LigerSwiGLUMLP(base.config)
     layers[1].mlp.forward = MethodType(swiglu.LigerSwiGLUMLP.forward, layers[1].mlp)
+    fresh = deepcopy(base)
     config = LoraConfig(task_type="CAUSAL_LM", target_modules="all-linear", r=4, init_lora_weights=False)
     model = get_peft_model(base, config).to(device, torch.bfloat16).train()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -147,9 +167,12 @@ def _qwen_activation(device):
     ids = torch.arange(32, device=device)[None]
     params = tuple(p for p in model.parameters() if p.requires_grad)
 
-    def evaluate():
+    def evaluate(*, twice=False):
         out = model(input_ids=ids, labels=ids, use_cache=False)
-        return out.logits.detach(), out.loss.detach(), torch.autograd.grad(out.loss, params)
+        grads = torch.autograd.grad(out.loss, params, retain_graph=twice)
+        if twice:
+            torch.testing.assert_close(torch.autograd.grad(out.loss, params), grads, rtol=0, atol=0)
+        return out.logits.detach(), out.loss.detach(), grads
 
     expected = evaluate()
     assert all(g.count_nonzero() for g in expected[-1])
@@ -161,8 +184,13 @@ def _qwen_activation(device):
         patch.object(mlp_checkpoint, "_liger_activation", wraps=mlp_checkpoint._liger_activation) as fused,
         patch.object(mlp_checkpoint, "_gated_activation", wraps=mlp_checkpoint._gated_activation) as native,
     ):
-        torch.testing.assert_close(evaluate(), expected, rtol=0, atol=0)
-        assert fused.call_count == 4 and native.call_count == 2 * (len(layers) - 2)
+        torch.testing.assert_close(evaluate(twice=True), expected, rtol=0, atol=0)
+        assert fused.call_count == 6 and native.call_count == 3 * (len(layers) - 2)
+        with TemporaryDirectory() as directory:
+            model.save_pretrained(directory, save_embedding_layers=False)
+            restored = PeftModel.from_pretrained(fresh, directory, is_trainable=True)
+            restored.to(device, torch.bfloat16)
+            torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
         torch.testing.assert_close(evaluate(), expected, rtol=0, atol=0)
         assert all(layer._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for layer in layers)
 

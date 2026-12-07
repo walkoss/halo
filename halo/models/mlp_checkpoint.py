@@ -36,7 +36,8 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_tok
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
 _DECODER_FORWARDS = tuple(
-    (cls, cls.forward) for cls in (MuseGlimmerTextModel, MuseGlimmerTextDecoderLayer, MuseGlimmerTextMLP)
+    (cls, cls.forward)
+    for cls in (MuseGlimmerTextModel, MuseGlimmerTextDecoderLayer, MuseGlimmerTextAttention, MuseGlimmerTextMLP)
 )
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
@@ -336,14 +337,8 @@ def _activation_bytes(config, tokens):
 
 
 def _activation_costs(config, layers, tokens, retained):
-    hooks = nn.modules.module
-    if (
-        config._attn_implementation not in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
-        or hooks._global_forward_hooks
-        or hooks._global_forward_pre_hooks
-        or hooks._global_backward_hooks
-        or hooks._global_backward_pre_hooks
-        or (torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16)
+    if config._attn_implementation not in ("flash_attention_2", "flash_attention_3", "flash_attention_4") or (
+        torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16
     ):
         return None
     qwen = config.model_type == "qwen3"
@@ -367,11 +362,6 @@ def _activation_costs(config, layers, tokens, retained):
             native = getattr(mlp, "_checkpoint_mlp_forward", type(mlp).forward)
         if not (qwen and native is swiglu.LigerSwiGLUMLP.forward) and (
             native is not type(mlp).forward or type(mlp.act_fn) is not SiLUActivation or "forward" in vars(mlp.act_fn)
-        ):
-            return None
-        if any(
-            m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
-            for m in layer.modules()
         ):
             return None
         for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
@@ -423,9 +413,25 @@ def _checkpoint_plan(config, layers, tokens, budget, device):
     return activations, selected
 
 
+def _has_replay_hooks(model):
+    hooks = nn.modules.module
+    return bool(
+        hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+        or model._forward_hooks
+        or model._backward_hooks
+        or model._backward_pre_hooks
+        or any(hook is not _prepare for hook in model._forward_pre_hooks.values())
+        or any(
+            m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+            for m in model.layers.modules()
+        )
+    )
+
+
 def _prepare(model, args, kwargs):
-    if not model.training or not torch.is_grad_enabled():
-        return
     layers = []
     for layer in model.layers:
         current = getattr(layer, "_gradient_checkpointing_func", None)
@@ -444,7 +450,9 @@ def _prepare(model, args, kwargs):
             and current.keywords == {"use_reentrant": False}
         ):
             layers.append(layer)
-    if not layers or len(layers) != len(model.layers) or torch.compiler.is_compiling():
+    if not model.training or not torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return
+    if not layers or len(layers) != len(model.layers):
         return
     qwen = type(model) is Qwen3Model
     if qwen and ("forward" in vars(model) or model.config.model_type != "qwen3"):
@@ -457,6 +465,9 @@ def _prepare(model, args, kwargs):
     if type(inputs) is not torch.Tensor or not inputs.is_cuda or inputs.device != model.device:
         return
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+        return
+    # Budgeting can authorize compact CE even if no projection or activation fits.
+    if _has_replay_hooks(model):
         return
     tokens = inputs.size(0) * inputs.size(1)
     plan = _loss_plan.get()
