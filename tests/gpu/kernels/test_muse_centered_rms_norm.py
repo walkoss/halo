@@ -14,7 +14,6 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 from halo.kernels.rotary import Rotary
 from halo.models.centered_rms_norm import apply_centered_rms_norm
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
 
 
 def _compare(norm, stock, x, *, fused, dy=None):
@@ -34,12 +33,9 @@ def _compare(norm, stock, x, *, fused, dy=None):
     assert (type(actual.grad_fn) is not type(expected.grad_fn)) == fused
     grads = torch.autograd.grad(actual, inputs, dy)
     for got, want in zip((actual, *grads), (expected, *reference), strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
         if fused:
-            # FP32 reduction order can straddle a bf16 midpoint, but not systematically round early.
-            torch.testing.assert_close(got, want, rtol=torch.finfo(torch.bfloat16).eps, atol=2e-5)
-            assert fro_rel_err(got.detach(), want.detach()) < 5e-4
-        else:
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
     if fused:
         assert actual.stride() == expected.stride()
     for tensor, original in zip(tensors, saved, strict=True):
@@ -80,7 +76,7 @@ def _compare_rotary(device, stock, batches, trainable):
 def run(ctx):
     torch.manual_seed(42)
     checks = {}
-    for width in (128, 6656):
+    for width in (128, 384, 6656):
         norm = MuseGlimmerTextCenteredRMSNorm(width, eps=1e-4).to(ctx.device, torch.bfloat16)
         with torch.no_grad():
             norm.weight.uniform_(-1.5, 1.5)
@@ -92,8 +88,9 @@ def run(ctx):
         norm.requires_grad_(False)
         record_check(checks, f"{width}_frozen", partial(compare, x, fused=True))
         # At small magnitudes the configured epsilon materially affects both passes.
-        short = x.detach()[:1, :1] * 0.01
-        record_check(checks, f"{width}_one_row", partial(compare, short, fused=True))
+        short = x.detach()[:1, :16] * 0.01
+        record_check(checks, f"{width}_small", partial(compare, short, fused=True))
+        record_check(checks, f"{width}_one_row", partial(compare, short[:, :1], fused=width == 128))
         record_check(checks, f"{width}_neg_view", partial(compare, torch._neg_view(x.detach()), fused=False))
         record_check(checks, f"{width}_strided", partial(compare, x.detach().transpose(0, 1), fused=False))
         record_check(checks, f"{width}_fp32_input", partial(compare, x.detach().float(), fused=False))
@@ -114,7 +111,7 @@ def run(ctx):
         attn(x, position_embeddings=(x.cos(), x.sin()))
         rotate.assert_called_once()
     for heads in (32, 2):
-        rows = torch.randn(2, 17, heads, 128, device=ctx.device, dtype=torch.bfloat16)
+        rows = torch.randn(2, 257, heads, 128, device=ctx.device, dtype=torch.bfloat16)
         x = rows.transpose(1, 2)
         dy = torch.randn_like(x)
         record_check(checks, f"{heads}_heads", partial(compare, x, fused=True, dy=dy))

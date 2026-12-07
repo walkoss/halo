@@ -81,6 +81,8 @@ def _forward(self, x):
         and x.device == weight.device
         and x.numel()
         and x.shape[-1:] == weight.shape
+        # Wider rows use more than 32 reduction lanes in ATen at small row counts.
+        and (weight.numel() == 128 or x.numel() >= 16 * weight.numel())
     ):
         return centered_rms_norm(x, weight, self.eps)
     return MuseGlimmerTextCenteredRMSNorm.forward(self, x)
@@ -112,7 +114,7 @@ def apply_centered_rms_norm(model: nn.Module) -> None:
                 continue
         else:
             continue
-        if "forward" in vars(module) or not _supports_fusion(weight) or not 0 < width <= 8192 or width % 8:
+        if "forward" in vars(module) or not _supports_fusion(weight) or not 0 < width < 8192 or width % 128:
             continue
         key = (weight.device, width, forward)
         if key not in warmed:
