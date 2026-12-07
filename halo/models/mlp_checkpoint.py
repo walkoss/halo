@@ -28,6 +28,14 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_tok
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
+_CACHE_ORDER = (
+    ("mlp", "down_proj"),
+    ("mlp", "gate_proj"),
+    ("mlp", "up_proj"),
+    ("self_attn", "q_proj"),
+    ("self_attn", "gate_proj"),
+    ("self_attn", "o_proj"),
+)
 
 _activation_pass = ContextVar("activation_pass", default=None)
 _projection_pass = ContextVar("projection_pass", default=None)
@@ -256,14 +264,7 @@ def _plan(layers, tokens, budget, device):
     selected = {}
     # MLP contractions save the most GEMM work per byte. Spend leftover headroom on the larger
     # attention projections, not the narrow grouped-query K/V heads. Later layers release caches first.
-    for block, name in (
-        ("mlp", "down_proj"),
-        ("mlp", "gate_proj"),
-        ("mlp", "up_proj"),
-        ("self_attn", "q_proj"),
-        ("self_attn", "gate_proj"),
-        ("self_attn", "o_proj"),
-    ):
+    for block, name in _CACHE_ORDER:
         for layer in reversed(layers):
             adapter = getattr(getattr(layer, block, None), name, None)
             if type(adapter) is Linear and not (adapter.merged or adapter.disable_adapters or adapter.lora_variant):
@@ -310,7 +311,7 @@ def _activation_bytes(config, tokens):
     return tokens * (norms + attention + mlp + adapters)
 
 
-def _can_checkpoint_activation(config, layers, tokens, budget):
+def _activation_costs(config, layers, tokens, retained):
     hooks = nn.modules.module
     if (
         config._attn_implementation not in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
@@ -320,14 +321,11 @@ def _can_checkpoint_activation(config, layers, tokens, budget):
         or hooks._global_backward_pre_hooks
         or (torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16)
     ):
-        return False
-    # Leave one additional layer for backward temporaries, on top of the device margin.
-    budget -= (len(layers) + 1) * _activation_bytes(config, tokens)
-    if budget <= 0:
-        return False
+        return None
+    costs = dict.fromkeys(layers, retained)
     for layer in layers:
         if type(layer) is not MuseGlimmerTextDecoderLayer or "forward" in vars(layer):
-            return False
+            return None
         attn, mlp = layer.self_attn, layer.mlp
         if (
             type(attn) is not MuseGlimmerTextAttention
@@ -341,12 +339,12 @@ def _can_checkpoint_activation(config, layers, tokens, budget):
             or type(mlp.act_fn) is not SiLUActivation
             or "forward" in vars(mlp.act_fn)
         ):
-            return False
+            return None
         if any(
             m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
             for m in layer.modules()
         ):
-            return False
+            return None
         for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
             if (
                 type(proj) is not Linear
@@ -359,14 +357,39 @@ def _can_checkpoint_activation(config, layers, tokens, budget):
                 or proj.weight.requires_grad
                 or proj.weight.dtype != torch.bfloat16
             ):
-                return False
+                return None
             a, b = proj.lora_A["default"], proj.lora_B["default"]
             if not all(
                 type(p) is nn.Linear and p.weight.requires_grad and p.weight.dtype == torch.bfloat16 for p in (a, b)
             ):
-                return False
-            budget -= 2 * tokens * a.out_features
-    return budget >= 0
+                return None
+            costs[layer] += 2 * tokens * a.out_features
+    return costs
+
+
+def _checkpoint_plan(config, layers, tokens, budget, device):
+    retained = _activation_bytes(config, tokens)
+    # Full caches: down/O, gate/up and attention Q/gate. Reserve an extra layer for backward.
+    cache = 4 * tokens * (config.hidden_size + config.intermediate_size + config.head_dim * config.num_attention_heads)
+    if budget < 2 * retained + (len(layers) - 1) * cache:
+        return [], _plan(layers, tokens, budget, device)
+    costs = _activation_costs(config, layers, tokens, retained)
+    if costs and retained + sum(costs.values()) <= budget:
+        return layers, {}
+
+    selected = _plan(layers, tokens, budget, device)
+    if not costs or any(len(selected.get(layer, ())) != len(_CACHE_ORDER) for layer in layers):
+        return [], selected
+    cached = {layer: 2 * tokens * sum(p.out_features for p in selected[layer]) for layer in layers}
+    surplus = budget - retained - sum(cached.values())
+    activations = []
+    for layer in reversed(layers):
+        extra = costs[layer] - cached[layer]
+        if extra <= surplus:
+            surplus -= extra
+            activations.append(layer)
+            del selected[layer]
+    return activations, selected
 
 
 def _prepare(model, args, kwargs):
@@ -412,15 +435,17 @@ def _prepare(model, args, kwargs):
     budget = _budget(model.config, tokens, inputs.device, plan)
     if budget <= 0:
         return
-    if plan is not None and _can_checkpoint_activation(model.config, layers, tokens, budget):
-        for layer in layers:
+    if plan is None:
+        selected = _plan(layers, tokens, budget, inputs.device)
+    else:
+        activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device)
+        for layer in activations:
             if "forward" not in vars(layer.mlp):
                 layer.mlp.forward = MethodType(_mlp_forward, layer.mlp)
             layer._gradient_checkpointing_func = _selective_checkpoint(
                 layer._gradient_checkpointing_func, [], activation=layer.mlp
             )
-        return
-    for layer, projections in _plan(layers, tokens, budget, inputs.device).items():
+    for layer, projections in selected.items():
         for projection in projections:
             if "forward" not in vars(projection):
                 projection.forward = MethodType(_linear, projection)

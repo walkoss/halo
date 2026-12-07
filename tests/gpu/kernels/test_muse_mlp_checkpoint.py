@@ -100,20 +100,24 @@ def _activation(device):
 
     def evaluate():
         torch.cuda.set_rng_state(rng, device)
-        # Change boundaries with both graphs live, and backpropagate in forward order.
-        outputs = [model(input_ids=ids, labels=ids, use_cache=False) for _ in range(2)]
+        # Switch all-activation -> mixed -> all-projection with all three graphs live.
+        outputs = [model(input_ids=ids, labels=ids, use_cache=False) for _ in range(3)]
         results = [(o.logits.detach(), o.loss.detach(), torch.autograd.grad(o.loss, params)) for o in outputs]
         return results, torch.cuda.get_rng_state(device)
 
     expected = evaluate()
     mlp_checkpoint.install_mlp_checkpoint(base)
-    contractions = 2 * ids.numel() * decoder.config.hidden_size * len(decoder.layers)
+    tokens = ids.numel()
+    contractions = 2 * tokens * decoder.config.hidden_size * len(decoder.layers)
+    caches = mlp_checkpoint._plan(decoder.layers[:-1], tokens, 1 << 30, ids.device)
+    mixed = 2 * tokens * (sum(p.out_features for ps in caches.values() for p in ps) + 7 * config.r)
+    mixed += 2 * mlp_checkpoint._activation_bytes(decoder.config, tokens)
     with (
-        patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, contractions]),
+        patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, mixed, contractions]),
         patch.object(mlp_checkpoint, "_gated_activation", wraps=mlp_checkpoint._gated_activation) as activation,
     ):
         actual = evaluate()
-        assert activation.call_count == 2 * len(decoder.layers)
+        assert activation.call_count == 2 * (len(decoder.layers) + 1)
     for layer in decoder.layers:
         assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None
         assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]

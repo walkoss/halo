@@ -160,15 +160,25 @@ def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):
     layer = base.model.language_model.layers[0]
     mlp = layer.mlp
     tokens = 7
-    budget = 2 * mlp_checkpoint._activation_bytes(layer.config, tokens) + 2 * tokens * 7 * config.r
-    fits = partial(mlp_checkpoint._can_checkpoint_activation, layer.config, [layer], tokens)
+    layers = list(base.model.language_model.layers[:3])
+    reserve = mlp_checkpoint._activation_bytes(layer.config, tokens)
+    activation = reserve + 2 * tokens * 7 * config.r
+    full = reserve + len(layers) * activation
+    device = torch.device("cpu")
+    caches = mlp_checkpoint._plan(layers, tokens, full, device)
+    cache = 2 * tokens * sum(p.out_features for p in caches[layer])
+    first = reserve + activation + 2 * cache
+    plan = partial(mlp_checkpoint._checkpoint_plan, layer.config, layers, tokens, device=device)
     with monkeypatch.context() as patch:
         patch.setattr(layer.config, "_attn_implementation", "sdpa")
-        assert not fits(budget)
+        assert plan(full) == ([], caches)
         patch.setattr(layer.config, "_attn_implementation", "flash_attention_3")
-        assert fits(budget) and not fits(budget - 1)
+        assert plan(full) == (layers, {})
+        assert plan(full - 1) == (layers[:0:-1], {layer: caches[layer]})
+        assert plan(first) == ([layers[-1]], {m: caches[m] for m in layers[:-1]})
+        assert plan(first - 1) == ([], caches)
         with mlp.act_fn.register_forward_hook(lambda *args: None):
-            assert not fits(budget)
+            assert plan(first) == ([], caches)
 
     x = torch.randn(1, tokens, layer.config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
     params = [p for p in layer.parameters() if p.requires_grad]
