@@ -15,7 +15,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
 
-from halo.kernels import logprobs, lora_projection
+from halo.kernels import logprobs, lora_projection, rounded_swiglu
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
@@ -196,16 +196,44 @@ def _activation(device):
     mixed += 2 * mlp_checkpoint._activation_bytes(decoder.config, tokens)
     with (
         patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, mixed, contractions]),
-        patch.object(RoundedSwiGLU, "apply", wraps=RoundedSwiGLU.apply) as activation,
+        patch.object(rounded_swiglu._swiglu, "run", wraps=rounded_swiglu._swiglu.run) as kernel,
     ):
         actual = evaluate()
-        assert activation.call_count == len(decoder.layers) + 1
+        layers = len(decoder.layers)
+        # All three graphs launch once per layer; only whole-layer checkpoints replay.
+        forwards = sum(call.args[2] is None for call in kernel.call_args_list)
+        assert forwards == 3 * layers + (layers - 1) + layers
+        assert kernel.call_count - forwards == 3 * layers
+        assert mlp_checkpoint._activation_pass.get() is None
     for layer in decoder.layers:
         assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None
         assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]
     assert not torch.equal(rng, actual[-1])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     layer = decoder.layers[0]
+    mlp = layer.mlp
+    x = torch.randn(*ids.shape, decoder.config.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+    def hooked(run):
+        torch.cuda.set_rng_state(rng, device)
+        out = run(mlp, x)
+        return out, torch.autograd.grad(out.sum(), x), torch.cuda.get_rng_state(device)
+
+    # A hook installed after planning consumes RNG before up-projection dropout on both passes.
+    with (
+        mlp.act_fn.register_forward_hook(lambda _, args, out: torch.nn.functional.dropout(out, p=0.25)),
+        patch.object(RoundedSwiGLU, "apply", side_effect=AssertionError("Skipped activation hook")),
+    ):
+        run = layer._gradient_checkpointing_func
+        torch.testing.assert_close(hooked(run), hooked(run.projection_checkpoint), rtol=0, atol=0)
+    with (
+        patch.object(mlp, "forward", wraps=mlp.forward) as custom,
+        patch.object(mlp_checkpoint, "_budget", return_value=contractions),
+        patch.object(RoundedSwiGLU, "apply", side_effect=AssertionError("Skipped custom MLP")),
+    ):
+        mlp_checkpoint._prepare(decoder, (ids,), {})
+        hooked(layer._gradient_checkpointing_func)
+        assert custom.call_count == 2
     with layer.mlp.act_fn.register_forward_hook(lambda *args: None), patch.object(mlp_checkpoint, "_budget") as budget:
         mlp_checkpoint._prepare(decoder, (ids,), {})
         budget.assert_not_called()

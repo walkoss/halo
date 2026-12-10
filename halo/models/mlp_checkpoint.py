@@ -44,6 +44,7 @@ _DECODER_FORWARDS = tuple(
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
 )
+_MUSE_MLP_FORWARD = MuseGlimmerTextMLP.forward
 _SILU_FORWARD = SiLUActivation.forward
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 _CACHE_ORDER = (
@@ -236,32 +237,47 @@ def _has_global_hooks():
     )
 
 
+def _has_plain_silu(act):
+    return (
+        type(act) is SiLUActivation
+        and SiLUActivation.forward is _SILU_FORWARD
+        and "forward" not in vars(act)
+        and SiLUActivation.__call__ is nn.Module.__call__
+        and getattr(act._call_impl, "__func__", None) is nn.Module._call_impl
+        and act._compiled_call_impl is None
+        and not (act._forward_hooks or act._forward_pre_hooks or act._backward_hooks or act._backward_pre_hooks)
+        and not _has_global_hooks()
+    )
+
+
 def _mlp_forward(self, x):
     state = _activation_pass.get()
     native = getattr(self, "_checkpoint_mlp_forward", type(self).forward)
-    if state is None or state[0] is not self:
+    if state is None or state[0] is not self or not self.training:
         return native(self, x)
-    gate, up = self.gate_proj(x), self.up_proj(x)
-    if not (gate.requires_grad and up.requires_grad):
+    boundary = state[1]
+    muse = type(self) is MuseGlimmerTextMLP
+    if muse and native is not _MUSE_MLP_FORWARD:
+        return native(self, x)
+    act = self.act_fn if muse else None
+    gate = self.gate_proj(x)
+    if muse and not _has_plain_silu(act):
+        # A late hook or custom activation must run before up-projection dropout.
+        activated = act(gate) if boundary is None else boundary(act, gate)
+        return self.down_proj(activated * self.up_proj(x))
+    up = self.up_proj(x)
+    if boundary is not None and not (gate.requires_grad and up.requires_grad):
         raise RuntimeError("MLP expansions stopped training after planning activation checkpointing")
     if native is swiglu.LigerSwiGLUMLP.forward:
-        return self.down_proj(state[1](_liger_activation, gate, up))
-    act = self.act_fn
-    if (
-        type(self) is MuseGlimmerTextMLP
-        and type(act) is SiLUActivation
-        and SiLUActivation.forward is _SILU_FORWARD
-        and "forward" not in vars(act)
-        and not (act._forward_hooks or act._forward_pre_hooks or act._backward_hooks or act._backward_pre_hooks)
-        and not _has_global_hooks()
-        and supports_rounded_swiglu(gate, up)
-    ):
-        # This deterministic boundary saves only the two inputs and needs no RNG snapshot.
+        return self.down_proj(boundary(_liger_activation, gate, up))
+    if muse and supports_rounded_swiglu(gate, up):
         return self.down_proj(RoundedSwiGLU.apply(gate, up))
-    return self.down_proj(state[1](_gated_activation, act, gate, up))
+    if boundary is None:
+        return self.down_proj(_gated_activation(self.act_fn, gate, up))
+    return self.down_proj(boundary(_gated_activation, self.act_fn, gate, up))
 
 
-def _selective_checkpoint(original, projections, *, activation=None):
+def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=None):
     @wraps(original)
     def run(function, *args, **kwargs):
         if (mlp := owner().activation) is not None:
@@ -272,13 +288,17 @@ def _selective_checkpoint(original, projections, *, activation=None):
                 _activation_pass.reset(token)
         queues = {projection: deque() for projection in projections}
         passes = iter(((queues, False), (queues, True)))
+        # Capture this graph's boundary before another microbatch retires the plan.
+        whole = (replay_mlp, None) if queues and replay_mlp is not None else None
 
         def forward(*inputs, **options):
             # A second backward on a retained graph has already consumed the cache.
             token = _projection_pass.set(next(passes, None))
+            scope = _activation_pass.set(whole)
             try:
                 return function(*inputs, **options)
             finally:
+                _activation_pass.reset(scope)
                 _projection_pass.reset(token)
 
         return original(forward, *args, **kwargs)
@@ -381,6 +401,7 @@ def _activation_costs(config, layers, tokens, retained):
             or (not qwen and (type(attn.gate_proj) is not nn.Linear or attn.gate_proj.weight.requires_grad))
             or type(mlp) not in ((Qwen3MLP, swiglu.LigerSwiGLUMLP) if qwen else (MuseGlimmerTextMLP,))
             or getattr(mlp.forward, "__self__", None) is not mlp
+            or (not qwen and not _has_plain_silu(mlp.act_fn))
         ):
             return None
         native = mlp.forward.__func__
@@ -521,7 +542,20 @@ def _prepare(model, args, kwargs):
         for linear in projections:
             if "forward" not in vars(linear):
                 linear.forward = MethodType(_linear, linear)
-        layer._gradient_checkpointing_func = _selective_checkpoint(layer._gradient_checkpointing_func, projections)
+        mlp = None
+        if (
+            type(layer) is MuseGlimmerTextDecoderLayer
+            and "forward" not in vars(layer)
+            and type(layer.mlp) is MuseGlimmerTextMLP
+        ):
+            module = layer.mlp
+            if "forward" not in vars(module):
+                module.forward = MethodType(_mlp_forward, module)
+            if getattr(module.forward, "__func__", None) is _mlp_forward:
+                mlp = module
+        layer._gradient_checkpointing_func = _selective_checkpoint(
+            layer._gradient_checkpointing_func, projections, replay_mlp=mlp
+        )
 
 
 def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
