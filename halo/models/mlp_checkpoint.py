@@ -327,7 +327,11 @@ def _budget(config, tokens, device, plan=None):
         saved = config.vocab_size * ((16 - plane_bytes) * tokens - 12 * chunk)
         if saved > 0:
             plan.compact = True
-            budget += saved
+            # Model storage and the compact loss workspace are already accounted for.
+            # Reserve slack on the remaining pool, with room for one transient decoder layer.
+            remaining = available - working + saved
+            reserve = max(int(remaining * (1 - DENSE_BUDGET_FRACTION)), _activation_bytes(config, tokens))
+            budget = max(budget + saved, remaining - reserve)
     return budget
 
 

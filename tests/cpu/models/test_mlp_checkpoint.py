@@ -310,6 +310,7 @@ def test_loss_switch_tracks_activation_size_not_weight_size(monkeypatch):
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
+    monkeypatch.setattr(mlp_checkpoint, "_activation_bytes", lambda config, tokens: 1000)
     for tokens in (8, 16):
         plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, tokens))
         native = mlp_checkpoint._budget(config, tokens, 0)
@@ -374,10 +375,18 @@ def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monk
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
     native = mlp_checkpoint._budget(config, 8, 0)
+    monkeypatch.setattr(mlp_checkpoint, "_activation_bytes", lambda config, tokens: 4000)
     for batch, bf16, saved in [(1, False, 8), (1, True, 8), (2, False, 4), (2, True, 8)]:
         plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch), bf16_metrics=bf16)
         assert mlp_checkpoint._budget(config, 8, 0, plan) == native + (8 * saved - 12) * 128
         assert plan.compact
+
+    # A smaller transient layer lets the reserve scale with the uncommitted pool.
+    remaining = 16000 - 8 * (2 * 8 * 2 + 8 * 128) - 12 * 128
+    for layer_bytes in (100, 2000):
+        monkeypatch.setattr(mlp_checkpoint, "_activation_bytes", lambda config, tokens, size=layer_bytes: size)
+        reserve = max(layer_bytes, int(remaining * (1 - mlp_checkpoint.DENSE_BUDGET_FRACTION)))
+        assert mlp_checkpoint._budget(config, 8, 0, plan) == remaining - reserve
 
 
 def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
