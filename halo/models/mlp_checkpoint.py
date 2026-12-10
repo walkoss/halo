@@ -487,17 +487,18 @@ def _prepare(model, args, kwargs):
     else:
         activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device)
         for layer in activations:
-            if layer.mlp.forward.__func__ is not _mlp_forward:
-                if "forward" in vars(layer.mlp):
-                    layer.mlp._checkpoint_mlp_forward = layer.mlp.forward.__func__
-                layer.mlp.forward = MethodType(_mlp_forward, layer.mlp)
+            module = layer.mlp
+            if module.forward.__func__ is not _mlp_forward:
+                if "forward" in vars(module):
+                    module._checkpoint_mlp_forward = module.forward.__func__
+                module.forward = MethodType(_mlp_forward, module)
             layer._gradient_checkpointing_func = _selective_checkpoint(
-                layer._gradient_checkpointing_func, [], activation=layer.mlp
+                layer._gradient_checkpointing_func, [], activation=module
             )
     for layer, projections in selected.items():
-        for projection in projections:
-            if "forward" not in vars(projection):
-                projection.forward = MethodType(_linear, projection)
+        for linear in projections:
+            if "forward" not in vars(linear):
+                linear.forward = MethodType(_linear, linear)
         layer._gradient_checkpointing_func = _selective_checkpoint(layer._gradient_checkpointing_func, projections)
 
 

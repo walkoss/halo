@@ -71,15 +71,15 @@ def _forward(self, x, *args, **kwargs):
 def install_lora_projection(model: nn.Module) -> None:
     """Warm one shape-independent kernel before binding eligible PEFT linears."""
     warmed = False
-    for layer in model.modules():
-        if type(layer) is not Linear or "forward" in vars(layer):
+    for linear in model.modules():
+        if type(linear) is not Linear or "forward" in vars(linear):
             continue
-        for b in layer.lora_B.values():
+        for b in linear.lora_B.values():
             if _supports_projection(b):
                 if not warmed:
                     with torch.no_grad():
                         h = b.weight.new_zeros((64, 64))
                         LoraProjection.apply(h.new_zeros((64, 128)), h, b.weight[:128], 2.0)
                     warmed = True
-                layer.forward = MethodType(_forward, layer)
+                linear.forward = MethodType(_forward, linear)
                 break
