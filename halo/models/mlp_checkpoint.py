@@ -33,6 +33,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
+from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.lora_projection import _CachedProjection, _projection_pass
 
@@ -43,6 +44,7 @@ _DECODER_FORWARDS = tuple(
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
 )
+_SILU_FORWARD = SiLUActivation.forward
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 _CACHE_ORDER = (
     ("mlp", "down_proj"),
@@ -224,6 +226,16 @@ def _liger_activation(gate, up):
     return swiglu._swiglu_dispatch(gate, up)
 
 
+def _has_global_hooks():
+    hooks = nn.modules.module
+    return bool(
+        hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
+    )
+
+
 def _mlp_forward(self, x):
     state = _activation_pass.get()
     native = getattr(self, "_checkpoint_mlp_forward", type(self).forward)
@@ -234,7 +246,19 @@ def _mlp_forward(self, x):
         raise RuntimeError("MLP expansions stopped training after planning activation checkpointing")
     if native is swiglu.LigerSwiGLUMLP.forward:
         return self.down_proj(state[1](_liger_activation, gate, up))
-    return self.down_proj(state[1](_gated_activation, self.act_fn, gate, up))
+    act = self.act_fn
+    if (
+        type(self) is MuseGlimmerTextMLP
+        and type(act) is SiLUActivation
+        and SiLUActivation.forward is _SILU_FORWARD
+        and "forward" not in vars(act)
+        and not (act._forward_hooks or act._forward_pre_hooks or act._backward_hooks or act._backward_pre_hooks)
+        and not _has_global_hooks()
+        and supports_rounded_swiglu(gate, up)
+    ):
+        # This deterministic boundary saves only the two inputs and needs no RNG snapshot.
+        return self.down_proj(RoundedSwiGLU.apply(gate, up))
+    return self.down_proj(state[1](_gated_activation, act, gate, up))
 
 
 def _selective_checkpoint(original, projections, *, activation=None):
@@ -416,12 +440,8 @@ def _checkpoint_plan(config, layers, tokens, budget, device):
 
 
 def _has_replay_hooks(model):
-    hooks = nn.modules.module
     return bool(
-        hooks._global_forward_hooks
-        or hooks._global_forward_pre_hooks
-        or hooks._global_backward_hooks
-        or hooks._global_backward_pre_hooks
+        _has_global_hooks()
         or model._forward_hooks
         or model._backward_hooks
         or model._backward_pre_hooks
@@ -528,4 +548,5 @@ def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
         if type(module) is MuseGlimmerForConditionalGeneration:
             _install_compact_loss(module, trainer)
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
+            warm_rounded_swiglu(device)
             module.register_forward_pre_hook(_prepare, with_kwargs=True)

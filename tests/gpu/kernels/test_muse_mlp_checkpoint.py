@@ -16,6 +16,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.kernels import logprobs, lora_projection
+from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
@@ -135,6 +136,37 @@ def _tuned_replay(device):
             torch.autograd.grad(out.sum(), params)
 
 
+def _rounded_gate(device):
+    # Exercise every finite bf16 gate, including the derivative's zero crossing and signed zeros.
+    gate = torch.arange(-32768, 32768, device=device).short().view(torch.bfloat16)
+    gate.masked_fill_(~gate.isfinite(), 0).requires_grad_()
+    up = torch.randn_like(gate, requires_grad=True)
+    dy = torch.randn(gate.numel(), 2, device=device, dtype=gate.dtype)[:, 1]
+    assert supports_rounded_swiglu(gate, up)
+    assert not supports_rounded_swiglu(gate, dy)
+    assert not supports_rounded_swiglu(gate[1:513], up[:512])
+    assert not supports_rounded_swiglu(gate[:511], up[:511])
+    out = RoundedSwiGLU.apply(gate, up)
+    saved_gate, saved_up = out.grad_fn.saved_tensors
+    assert saved_gate is gate and saved_up is up
+    eager = torch.nn.functional.silu(gate) * up
+    assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
+    expected = torch.autograd.grad(eager, (gate, up), dy)
+    for _ in range(2):
+        actual = torch.autograd.grad(out, (gate, up), dy, retain_graph=True)
+        for a, b in zip(actual, expected, strict=True):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    higher = torch.autograd.grad(out, (gate, up), dy, create_graph=True)
+    assert all(g.requires_grad for g in higher)
+    torch.testing.assert_close(higher, expected, rtol=0, atol=0)
+    for projection in (gate, up):
+        out = RoundedSwiGLU.apply(gate, up)
+        with torch.no_grad():
+            projection.zero_()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(out, (gate, up), dy)
+
+
 def _activation(device):
     base = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).to(device, torch.bfloat16)
     targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
@@ -164,10 +196,10 @@ def _activation(device):
     mixed += 2 * mlp_checkpoint._activation_bytes(decoder.config, tokens)
     with (
         patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, mixed, contractions]),
-        patch.object(mlp_checkpoint, "_gated_activation", wraps=mlp_checkpoint._gated_activation) as activation,
+        patch.object(RoundedSwiGLU, "apply", wraps=RoundedSwiGLU.apply) as activation,
     ):
         actual = evaluate()
-        assert activation.call_count == 2 * (len(decoder.layers) + 1)
+        assert activation.call_count == len(decoder.layers) + 1
     for layer in decoder.layers:
         assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None
         assert layer._gradient_checkpointing_func.projections == [layer.mlp.down_proj.base_layer]
@@ -236,6 +268,7 @@ def run(ctx):
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
     record_check(checks, "tuned_replay", partial(_tuned_replay, ctx.device))
+    record_check(checks, "rounded_gate", partial(_rounded_gate, ctx.device))
     record_check(checks, "activation_boundary", partial(_activation, ctx.device))
     record_check(checks, "qwen_activation", partial(_qwen_activation, ctx.device))
     return {"checks": checks}
