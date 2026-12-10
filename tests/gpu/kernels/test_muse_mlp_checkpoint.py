@@ -6,14 +6,16 @@ from tempfile import TemporaryDirectory
 from types import MethodType
 from unittest.mock import patch
 
+import pytest
 import torch
 from liger_kernel.transformers import swiglu
 from peft import LoraConfig, PeftModel, get_peft_model
+from peft.tuners.lora.layer import Linear
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
 
-from halo.kernels import logprobs
+from halo.kernels import logprobs, lora_projection
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
@@ -99,6 +101,38 @@ def _replay(device):
         assert out.logits.dtype == torch.float32
         budget.assert_not_called()
         assert all(layer._gradient_checkpointing_func.func is mlp_checkpoint.checkpoint for layer in decoder.layers)
+
+
+def _tuned_replay(device):
+    base = torch.nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16).requires_grad_(False)
+    config = LoraConfig(r=64, lora_dropout=0.25, init_lora_weights=False)
+    layer = Linear(base, "default", config, r=64).train()
+    install_lora_projection(layer)
+    base.forward = MethodType(mlp_checkpoint._linear, base)
+    original = partial(mlp_checkpoint.checkpoint, use_reentrant=False)
+    cached = mlp_checkpoint._selective_checkpoint(original, [base])
+    x = torch.randn(64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    params = (x, layer.lora_A["default"].weight, layer.lora_B["default"].weight)
+    rng = torch.cuda.get_rng_state(device)
+
+    def evaluate(run, launches):
+        torch.cuda.set_rng_state(rng, device)
+        with patch.object(lora_projection._project, "run", wraps=lora_projection._project.run) as kernel:
+            # One full tile and one base-only cache entry for the same projection.
+            out = run(lambda t: (layer(t) + layer(t[:1])).sin(), x)
+            grads = torch.autograd.grad(out.sum(), params, retain_graph=True)
+            assert kernel.call_count == launches
+            torch.testing.assert_close(torch.autograd.grad(out.sum(), params), grads, rtol=0, atol=0)
+            assert kernel.call_count == launches + 1
+        return out.detach(), grads, torch.cuda.get_rng_state(device)
+
+    torch.testing.assert_close(evaluate(cached, 1), evaluate(original, 2), rtol=0, atol=0)
+    for weight in (*params[1:], base.weight, None):
+        out = cached(layer, x)
+        with torch.no_grad():
+            (out if weight is None else weight).add_(0.01)
+        with pytest.raises(RuntimeError, match="mutated before checkpoint replay"):
+            torch.autograd.grad(out.sum(), params)
 
 
 def _activation(device):
@@ -201,6 +235,7 @@ def run(ctx):
     checks = {}
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
+    record_check(checks, "tuned_replay", partial(_tuned_replay, ctx.device))
     record_check(checks, "activation_boundary", partial(_activation, ctx.device))
     record_check(checks, "qwen_activation", partial(_qwen_activation, ctx.device))
     return {"checks": checks}

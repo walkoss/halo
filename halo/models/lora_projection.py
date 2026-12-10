@@ -1,6 +1,8 @@
 """Instance-local PEFT output fusion for single-device LoRA training."""
 
+from contextvars import ContextVar
 from types import MethodType
+from typing import NamedTuple
 
 import torch
 from peft.tuners.lora.layer import Linear
@@ -8,6 +10,43 @@ from torch import nn
 from torch.nn.modules import module
 
 from halo.kernels.lora_projection import LoraProjection
+
+_projection_pass = ContextVar("projection_pass", default=None)
+
+
+class _CachedProjection(NamedTuple):
+    out: torch.Tensor
+    version: int
+    weight: nn.Parameter
+    weight_version: int
+    adapter: tuple | None = None
+
+
+def _adapter_stamp(layer, a, b, dropout, scale):
+    if (
+        type(a) is not nn.Linear
+        or a.bias is not None
+        or not _is_dense_bf16(a.weight)
+        or type(dropout) not in (nn.Dropout, nn.Identity)
+        or getattr(dropout, "inplace", False)
+        or "forward" in vars(a)
+        or "forward" in vars(dropout)
+        or module._global_forward_hooks
+        or module._global_forward_pre_hooks
+        or module._global_backward_hooks
+        or module._global_backward_pre_hooks
+        or any(
+            m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+            for m in (layer, layer.base_layer, a, dropout)
+        )
+        or any(
+            type(w) is not nn.Parameter or not w.requires_grad or torch.is_inference(w) for w in (a.weight, b.weight)
+        )
+    ):
+        return None
+    # Keep parameters alive; compare identity before versions without tensor equality.
+    weights = tuple((id(w), w._version, w) for w in (a.weight, b.weight))
+    return layer, weights, scale, dropout, dropout.training, getattr(dropout, "p", 0)
 
 
 def _is_dense_bf16(t):
@@ -51,8 +90,18 @@ def _forward(self, x, *args, **kwargs):
     a, b, scale = self.lora_A[name], self.lora_B[name], self.scaling[name]
     if not _supports_projection(b) or type(scale) is not float:
         return Linear.forward(self, x)
-    base = self.base_layer(x)
-    hidden = a(self.lora_dropout[name](self._cast_input_dtype(x, a.weight.dtype)))
+    dropout = self.lora_dropout[name]
+    state = _projection_pass.get()
+    queue = state[0].get(self.base_layer) if state else None
+    entry = queue[0] if queue and state[1] else None
+    replay = entry is not None and entry.adapter is not None
+    if replay:
+        if _adapter_stamp(self, a, b, dropout, scale) != entry.adapter:
+            raise RuntimeError("LoRA adapter mutated before checkpoint replay")
+        base = self.base_layer(x, tuned=True)
+    else:
+        base = self.base_layer(x)
+    hidden = a(dropout(self._cast_input_dtype(x, a.weight.dtype)))
     if (
         not (module._global_forward_hooks or module._global_forward_pre_hooks)
         and not (module._global_backward_hooks or module._global_backward_pre_hooks)
@@ -64,7 +113,14 @@ def _forward(self, x, *args, **kwargs):
         and 0 < hidden.numel() < 2**31
         and hidden.numel() % (64 * 64) == 0
     ):
-        return LoraProjection.apply(base, hidden, b.weight, scale)
+        out = LoraProjection.apply(base, hidden, b.weight, scale, replay)
+        if queue and not state[1] and queue[-1] is not None:
+            stamp = _adapter_stamp(self, a, b, dropout, scale)
+            if stamp is not None:
+                queue[-1] = queue[-1]._replace(out=out.detach(), version=out._version, adapter=stamp)
+        return out
+    if replay:
+        raise RuntimeError("LoRA projection layout changed before checkpoint replay")
     return (base + b(hidden) * scale).to(base.dtype)
 
 

@@ -22,9 +22,13 @@ class LoraProjection(torch.autograd.Function):
     """Add the scaled B projection on full, contiguous 64 × 128 output tiles."""
 
     @staticmethod
-    def forward(ctx, base, hidden, weight, scale):
+    def forward(ctx, base, hidden, weight, scale, replay=False):
         ctx.save_for_backward(hidden, weight)
         ctx.scale = scale
+        if replay:
+            # The intercepted base mm already carries the tuned output. Neither
+            # backward needs the base value, only the original graph and saves.
+            return base.detach()
         out = torch.empty_like(base)
         grid = (hidden.numel() // (64 * 64), weight.size(0) // 128)
         _project[grid](hidden, weight, base, out, weight.size(0), scale, enable_fp_fusion=False)
@@ -37,4 +41,4 @@ class LoraProjection(torch.autograd.Function):
             scaled = (grad * ctx.scale).reshape(-1, weight.size(0))
             dh = (scaled @ weight).view_as(hidden) if ctx.needs_input_grad[1] else None
             dw = scaled.T @ hidden.view(-1, 64) if ctx.needs_input_grad[2] else None
-        return grad, dh, dw, None
+        return grad, dh, dw, None, None

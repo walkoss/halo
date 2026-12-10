@@ -34,6 +34,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
+from halo.models.lora_projection import _CachedProjection, _projection_pass
 
 _DECODER_FORWARDS = tuple(
     (cls, cls.forward)
@@ -53,7 +54,6 @@ _CACHE_ORDER = (
 )
 
 _activation_pass = ContextVar("activation_pass", default=None)
-_projection_pass = ContextVar("projection_pass", default=None)
 _loss_plan = ContextVar("loss_plan", default=None)
 
 
@@ -167,7 +167,7 @@ class _ProjectionReplay(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _linear(self, input):
+def _linear(self, input, *, tuned=False):
     state = _projection_pass.get()
     if state is None or (queue := state[0].get(self)) is None:
         return nn.Linear.forward(self, input)
@@ -187,14 +187,16 @@ def _linear(self, input):
     )
     if not state[1]:
         out = nn.Linear.forward(self, input)
-        queue.append((out.detach(), out._version, weight, weight._version) if supported else None)
+        queue.append(_CachedProjection(out.detach(), out._version, weight, weight._version) if supported else None)
         return out
     if not queue:
         raise RuntimeError("Unexpected extra projection during checkpoint replay")
     entry = queue.popleft()
     if entry is None:
         return nn.Linear.forward(self, input)
-    out, version, saved_weight, weight_version = entry
+    out, version, saved_weight, weight_version, adapter = entry
+    if tuned != (adapter is not None):
+        raise RuntimeError("LoRA adapter changed before checkpoint replay")
     if out._version != version or weight is not saved_weight or weight._version != weight_version:
         raise RuntimeError("Cached projection or frozen weight mutated before checkpoint replay")
     if (
