@@ -118,6 +118,11 @@ def run(ctx):
         record_check(checks, f"{heads}_heads_dense_grad", partial(compare, x, fused=True, dy=dy.contiguous()))
         record_check(checks, f"{heads}_heads_cp", partial(compare, rows, fused=True))
         record_check(checks, f"{heads}_heads_sliced", partial(compare, x.detach()[:, :, ::2], fused=False))
+    # A partial head tile and near-cancelling gradients expose fp32 reduction-order differences.
+    x = torch.randn(1, 65535, 1, 128, device=ctx.device, dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    dy[:, ::2] = x[:, ::2]
+    record_check(checks, "odd_heads", partial(compare, x, fused=True, dy=dy))
     return {"checks": checks}
 
 

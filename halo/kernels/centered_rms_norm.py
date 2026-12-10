@@ -6,54 +6,76 @@ import triton.language as tl
 
 
 @triton.jit
-def _row_sum(v, BLOCK: tl.constexpr):
+def _row_sum(v, BLOCK: tl.constexpr, ROWS: tl.constexpr):
     # ATen's vectorized fp32 reduction assigns four consecutive values per lane.
     # Keep its 128 accumulators independent until every strip has been added.
-    acc = tl.sum(tl.reshape(v, (BLOCK // 128, 128)), 0)
-    even, odd = tl.split(tl.reshape(acc, (64, 2)))
-    a, c = tl.split(tl.reshape(even, (32, 2)))
-    b, d = tl.split(tl.reshape(odd, (32, 2)))
-    return tl.sum(((a + b) + c) + d, 0)
+    axis: tl.constexpr = 0 if ROWS == 1 else 1
+    strips: tl.constexpr = (BLOCK // 128, 128) if ROWS == 1 else (ROWS, BLOCK // 128, 128)
+    pairs: tl.constexpr = (64, 2) if ROWS == 1 else (ROWS, 64, 2)
+    lanes: tl.constexpr = (32, 2) if ROWS == 1 else (ROWS, 32, 2)
+    acc = tl.sum(tl.reshape(v, strips), axis)
+    even, odd = tl.split(tl.reshape(acc, pairs))
+    a, c = tl.split(tl.reshape(even, lanes))
+    b, d = tl.split(tl.reshape(odd, lanes))
+    return tl.sum(((a + b) + c) + d, axis)
 
 
-@triton.jit
-def _norm(X, W, DY, Out, Moment, eps, N: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["n_rows"])
+def _norm(X, W, DY, Out, Moment, eps, n_rows, N: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
     col = tl.arange(0, BLOCK)
-    if N > 128:
-        # One accumulator per thread, so the strip reduction is local and sequential.
+    if ROWS == 1:
+        # Keep wide rows 1D with one accumulator per thread for local, sequential strip sums.
         col = tl.max_contiguous(col, 1)
-    idx = tl.program_id(0).to(tl.int64) * N + col
-    x = tl.load(X + idx, col < N, other=0).to(tl.float32)
+        row = tl.program_id(0)
+        idx = row.to(tl.int64) * N + col
+        mask = col < N
+        valid = None
+    else:
+        row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        idx = row[:, None].to(tl.int64) * N + col[None, :]
+        valid = row < n_rows
+        mask = valid[:, None]
+    x = tl.load(X + idx, mask, other=0).to(tl.float32)
     scale = 1.0 if W is None else 1.0 + tl.load(W + col, col < N, other=0).to(tl.float32)
-    mean = _row_sum(x * x, BLOCK) * (1.0 / N) + eps
+    mean = _row_sum(x * x, BLOCK, ROWS) * (1.0 / N) + eps
     inv = tl.rsqrt(mean)
+    factor = inv if ROWS == 1 else inv[:, None]
     if DY is None:
         if W is None:
-            tl.store(Moment + tl.program_id(0), mean)
-        out = (x * inv) * scale
+            tl.store(Moment + row, mean, valid)
+        out = (x * factor) * scale
     else:
-        grad = tl.load(DY + idx, col < N, other=0).to(tl.float32) * scale
-        dot = _row_sum(grad * x, BLOCK)
+        grad = tl.load(DY + idx, mask, other=0).to(tl.float32) * scale
+        dot = _row_sum(grad * x, BLOCK, ROWS)
         # CUDA pow(-0.5) dispatches to rsqrt, but its derivative uses pow(-1.5), not inv cubed.
-        dmean = dot * (-0.5 * tl.load(Moment + tl.program_id(0))) if W is None else -0.5 * dot * (inv * inv * inv)
-        out = grad * inv + (dmean * (1.0 / N)) * (2.0 * x)
-    tl.store(Out + idx, out, col < N)
+        if W is None:
+            dmean = dot * (-0.5 * tl.load(Moment + row, valid, other=None if ROWS == 1 else 0))
+        else:
+            dmean = -0.5 * dot * (inv * inv * inv)
+        if ROWS != 1:
+            dmean = dmean[:, None]
+        out = grad * factor + (dmean * (1.0 / N)) * (2.0 * x)
+    tl.store(Out + idx, out, mask)
 
 
 def _launch(x, weight, eps, moment, dy=None):
     n = x.shape[-1]
+    n_rows = x.numel() // n
+    rows = 4 if n == 128 else 1  # One warp per head, four contiguous values per lane.
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     with torch.cuda.device(x.device):
-        _norm[(x.numel() // n,)](
+        _norm[(triton.cdiv(n_rows, rows),)](
             x,
             weight,
             dy,
             out,
             moment,
             eps,
+            None if rows == 1 else n_rows,
             n,
             triton.next_power_of_2(n),
-            num_warps=1 if n == 128 else 4,
+            rows,
+            num_warps=4,
             enable_fp_fusion=False,
         )
     return out
