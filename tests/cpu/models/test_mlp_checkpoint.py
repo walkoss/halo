@@ -17,8 +17,6 @@ from halo.models import mlp_checkpoint
 from scripts.training import sft
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
-pytestmark = pytest.mark.cpu
-
 
 class CustomLinear(nn.Linear):
     pass
@@ -444,4 +442,4 @@ def test_compact_loss_leaves_muse_logits_and_custom_loss_untouched():
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
