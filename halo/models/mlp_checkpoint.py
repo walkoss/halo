@@ -32,7 +32,8 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3Model,
 )
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_logprobs
+from halo.kernels import selected_logprobs
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.lora_projection import _CachedProjection, _projection_pass
@@ -92,6 +93,48 @@ def _has_bf16_metrics(model):
     )
 
 
+class _SelectedLogprobs(torch.autograd.Function):
+    """Replay native fp32 log-softmax directly into one contiguous bf16 logits gradient."""
+
+    @staticmethod
+    def forward(ctx, logits, indices, rows, direct_nll=False):
+        ctx.rows = rows
+        ctx.direct_nll = direct_nll
+        fused = selected_logprobs.has_warmed_logprobs(logits, indices)
+        values, peaks = [], []
+        for x, i in zip(logits.split(rows), indices.split(rows), strict=True):
+            logps = x.float().log_softmax(-1)
+            values.append(logps.gather(1, i))
+            if fused:
+                peaks.append(selected_logprobs.logprob_peaks(x, logps))
+            del logps
+        ctx.save_for_backward(logits, indices, torch.cat(peaks) if fused else None)
+        return torch.cat(values)
+
+    @staticmethod
+    def backward(ctx, grad):
+        logits, indices, peaks = ctx.saved_tensors
+        if not ctx.direct_nll:
+            # Gather adds into zero (CUDA atomics can flush subnormals); NLL assigns directly.
+            # One class per row preserves native scatter_add_ dispatch without a vocabulary plane.
+            grad = torch.zeros_like(grad).scatter_add_(1, torch.zeros_like(indices), grad)
+        if peaks is not None and not torch.is_grad_enabled():
+            return selected_logprobs.selected_logprobs_backward(logits, indices, peaks, grad), None, None, None
+        out = torch.empty_like(logits)
+        # Only the selected column changes. A higher-order graph needs each upstream tile intact.
+        scratch = None if torch.is_grad_enabled() else grad.new_zeros((ctx.rows, logits.size(1)))
+        for start in range(0, logits.size(0), ctx.rows):
+            tile = slice(start, start + ctx.rows)
+            logps = logits[tile].float().log_softmax(-1)
+            upstream = torch.zeros_like(logps) if scratch is None else scratch[: logps.size(0)]
+            upstream.scatter_(1, indices[tile], grad[tile])
+            out[tile].copy_(torch.ops.aten._log_softmax_backward_data(upstream, logps, -1, torch.float32))
+            if scratch is not None:
+                upstream.scatter_(1, indices[tile], 0.0)
+            del logps, upstream
+        return out, None, None, None
+
+
 def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
     plan = _loss_plan.get()
     if plan is None or not plan.compact or labels is not plan.labels:
@@ -109,10 +152,13 @@ def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
             "Muse logits or loss options changed after budgeting for compact CE; "
             "unset HALO_MUSE_REPLAY before launching SFT to keep the native loss."
         )
-    logps, mask = next_token_logprobs(logits, labels)
+    shifted = next_token_targets(labels).reshape(-1, 1)
+    ignored = shifted == LABEL_IGNORE_INDEX
+    rows = min(labels.size(1), logit_chunk_rows(vocab_size))
+    logps = _SelectedLogprobs.apply(logits.view(-1, vocab_size), shifted.masked_fill(ignored, 0), rows, True)
     # One class per row keeps the native NLL reduction and its backward scaling, even for an empty mask.
-    targets = torch.where(mask, 0, LABEL_IGNORE_INDEX)
-    return nn.functional.nll_loss(logps.reshape(-1, 1), targets.flatten(), ignore_index=LABEL_IGNORE_INDEX)
+    targets = torch.where(ignored, LABEL_IGNORE_INDEX, 0)
+    return nn.functional.nll_loss(logps, targets.flatten(), ignore_index=LABEL_IGNORE_INDEX)
 
 
 @wraps(MuseGlimmerForConditionalGeneration.forward)
@@ -155,6 +201,7 @@ def _sft_forward(self, *args, **kwargs):
 def _install_compact_loss(model, trainer=None):
     model._checkpoint_trainer = ref(trainer) if trainer is not None else None
     if "forward" not in vars(model) and model.loss_function is ForCausalLMLoss:
+        selected_logprobs.warm_selected_logprobs(model.device, model.model.language_model.config.vocab_size)
         model.loss_function = _causal_loss
         model.forward = MethodType(_sft_forward, model)
 

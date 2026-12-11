@@ -15,7 +15,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
 
-from halo.kernels import logprobs, lora_projection, rounded_swiglu
+from halo.kernels import logprobs, lora_projection, rounded_swiglu, selected_logprobs
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
@@ -23,8 +23,62 @@ from tests.common.harness import gpu_test_main, record_check
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 
+def _row_backward(device):
+    vocab = 202048
+    selected_logprobs.warm_selected_logprobs(device, vocab)
+    x = torch.randn(67, vocab, device=device, dtype=torch.bfloat16) * 5
+    i = torch.randint(vocab, (67, 1), device=device)
+    g = torch.randn(67, 2, device=device)[:, 1:]
+    x[:4] = -90
+    x[:4, 0] = 0
+    x[:4, 1] = -16
+    i[:4] = 0
+    g[:4, 0] = torch.tensor([-370.0, 0.37, 0.0, 1e-40], device=device)
+    x[4:8] = 0  # Tied maxima.
+    x[8:16] *= 8
+    # Put a non-target gradient at a bf16 rounding boundary to expose expf drift.
+    i[16:32] = 1
+    g[16:32, 0] = (1 + 2**-8) / x[16:32].float().log_softmax(-1)[:, 0].exp()
+    x.requires_grad_()
+    expected = x.float().log_softmax(-1).gather(1, i)
+    actual = mlp_checkpoint._SelectedLogprobs.apply(x, i, 11)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    native_first = torch.autograd.grad(expected, x, g, retain_graph=True)[0]
+    native = torch.autograd.grad(expected, x, g, create_graph=True)[0]
+    with patch.object(
+        selected_logprobs, "selected_logprobs_backward", wraps=selected_logprobs.selected_logprobs_backward
+    ) as fused:
+        first = torch.autograd.grad(actual, x, g, retain_graph=True)[0]
+        assert torch.equal(first.view(torch.int16), native_first.view(torch.int16)), "gather gradient"
+        higher = torch.autograd.grad(actual, x, g, create_graph=True)[0]
+        assert torch.equal(higher.view(torch.int16), native.view(torch.int16)), "differentiable gather gradient"
+        assert fused.call_count == 1
+    direction = torch.zeros_like(x).scatter_(1, i, 1.0)
+    torch.testing.assert_close(
+        torch.autograd.grad(higher, x, direction), torch.autograd.grad(native, x, direction), rtol=0, atol=0
+    )
+
+    # Deterministic scatter-add can use indexed accumulation instead of CUDA atomics.
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        for mode in (False, True):
+            torch.use_deterministic_algorithms(mode)
+            rows = x[:4].detach().requires_grad_()
+            targets = torch.ones_like(i[:4])
+            weights = g.new_tensor([[1e-40], [-1e-40], [0.0], [-0.0]])
+            ref = rows.float().log_softmax(-1).gather(1, targets)
+            got = mlp_checkpoint._SelectedLogprobs.apply(rows, targets, 3)
+            dx = torch.autograd.grad(got, rows, weights)[0]
+            expected_dx = torch.autograd.grad(ref, rows, weights)[0]
+            assert torch.equal(dx.view(torch.int16), expected_dx.view(torch.int16)), f"gather deterministic={mode}"
+    finally:
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn)
+
+
 def _compact_loss(device):
     vocab = 202048
+    selected_logprobs.warm_selected_logprobs(device, vocab)
     logits = torch.randn(2, 19, vocab, device=device, dtype=torch.bfloat16, requires_grad=True)
     labels = torch.randint(vocab, (2, 38), device=device)[:, 1::2]
     labels[0] = -100
@@ -33,14 +87,23 @@ def _compact_loss(device):
     expected = ForCausalLMLoss(logits, labels, vocab)
     token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, labels, compact=True))
     try:
-        with patch.object(logprobs, "LOGIT_CHUNK_ELEMENTS", 8 * vocab):
+        with patch.object(logprobs, "LOGIT_CHUNK_ELEMENTS", 8 * vocab), torch.autocast("cuda", torch.bfloat16):
             actual = mlp_checkpoint._causal_loss(logits, labels, vocab)
     finally:
         mlp_checkpoint._loss_plan.reset(token)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    torch.testing.assert_close(
-        torch.autograd.grad(-0.37 * actual, logits), torch.autograd.grad(-0.37 * expected, logits), rtol=0, atol=0
-    )
+    for scale in (-0.37, -2e-39, 2e-39):
+        actual_grad = torch.autograd.grad(scale * actual, logits, retain_graph=True)[0]
+        native_grad = torch.autograd.grad(scale * expected, logits, retain_graph=True)[0]
+        assert native_grad.any()
+        assert torch.equal(actual_grad.view(torch.int16), native_grad.view(torch.int16)), f"NLL scale={scale}"
+    ignored = labels[:1]
+    token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, ignored, compact=True))
+    try:
+        empty = mlp_checkpoint._causal_loss(logits[:1], ignored, vocab)
+    finally:
+        mlp_checkpoint._loss_plan.reset(token)
+    assert empty.isnan() and not torch.autograd.grad(empty, logits)[0].any()
 
 
 class _ProjectionCalls(TorchDispatchMode):
@@ -83,10 +146,10 @@ def _replay(device):
         patch.object(torch.cuda, "mem_get_info", return_value=(1 << 20, 1 << 20)),
         patch.object(torch.cuda, "memory_reserved", torch.cuda.memory_allocated),
         patch.object(logprobs, "LOGIT_CHUNK_ELEMENTS", 4 * decoder.config.vocab_size),
-        patch.object(mlp_checkpoint, "next_token_logprobs", wraps=logprobs.next_token_logprobs) as compact,
+        patch.object(mlp_checkpoint, "next_token_targets", wraps=logprobs.next_token_targets) as compact,
     ):
         actual, cached_calls = evaluate()
-        assert compact.call_count == 1 and compact.call_args.args[1] is batches[1]
+        assert compact.call_count == 1 and compact.call_args.args[0] is batches[1]
     assert stock_calls == [11, 71, 11, 71]
     assert cached_calls == [11, 71, 71]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -294,6 +357,7 @@ def run(ctx):
     torch.manual_seed(47)
     checks = {}
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
+    record_check(checks, "row_backward", partial(_row_backward, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
     record_check(checks, "tuned_replay", partial(_tuned_replay, ctx.device))
     record_check(checks, "rounded_gate", partial(_rounded_gate, ctx.device))

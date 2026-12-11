@@ -363,9 +363,30 @@ def test_compact_loss_preserves_native_mean_and_scaled_gradient(monkeypatch, emp
     finally:
         mlp_checkpoint._loss_plan.reset(token)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    tiles = []
+
+    class TraceBackward(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func not in (torch.ops.aten.cat.default, torch.ops.aten.stack.default)
+            if func == torch.ops.aten._log_softmax_backward_data.default:
+                tiles.append(args[0])
+            return func(*args, **(kwargs or {}))
+
+    with TraceBackward():
+        (grad,) = torch.autograd.grad(-0.37 * actual, logits, retain_graph=True)
+    assert [x.size(0) for x in tiles] == [3, 3, 3, 3, 2]
+    assert len({x.data_ptr() for x in tiles}) == 1
     torch.testing.assert_close(
-        torch.autograd.grad(-0.37 * actual, logits), torch.autograd.grad(-0.37 * expected, logits), rtol=0, atol=0
+        grad, torch.autograd.grad(-0.37 * expected, logits, retain_graph=True)[0], rtol=0, atol=0
     )
+    if not empty:
+        direction = torch.randn_like(logits)
+
+        def hessian_product(loss):
+            (first,) = torch.autograd.grad(loss, logits, create_graph=True)
+            return torch.autograd.grad(first, logits, direction)
+
+        torch.testing.assert_close(hessian_product(actual), hessian_product(expected), rtol=0, atol=0)
 
 
 def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monkeypatch):
