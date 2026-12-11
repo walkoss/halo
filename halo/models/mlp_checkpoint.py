@@ -324,10 +324,17 @@ def _mlp_forward(self, x):
     return self.down_proj(boundary(_gated_activation, self.act_fn, gate, up))
 
 
-def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=None):
+def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=None, admit=None):
     @wraps(original)
     def run(function, *args, **kwargs):
-        if (mlp := owner().activation) is not None:
+        current = owner()
+        if current.admit is not None:
+            promote = current.admit()
+            current.admit = None
+            if promote and replay_mlp is not None:
+                current.activation = replay_mlp
+                projections.clear()
+        if (mlp := current.activation) is not None:
             token = _activation_pass.set((mlp, original))
             try:
                 return function(*args, **kwargs)
@@ -353,6 +360,7 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
     run.projection_checkpoint = original
     run.projection_owner = owner = ref(run)
     run.activation = activation
+    run.admit = admit
     run.projections = projections
     return run
 
@@ -484,7 +492,26 @@ def _activation_costs(config, layers, tokens, retained):
     return costs
 
 
-def _checkpoint_plan(config, layers, tokens, budget, device):
+def _live_admissions(layers, cached, costs, surplus, device):
+    # All caches and the full transient layer have already been charged.
+    previous = torch.cuda.memory_allocated(device)
+    prior_cache = next_layer = 0
+
+    def admit(index, cache, extra):
+        nonlocal previous, prior_cache, next_layer, surplus
+        if index != next_layer:
+            raise RuntimeError("Muse live checkpoint planning requires decoder order")
+        now = torch.cuda.memory_allocated(device)
+        # Charge at least the prior cache, even on a free. Never reclaim the
+        # separate input reserve; growth before the first layer counts too.
+        surplus -= max(0, now - previous - prior_cache)
+        previous, prior_cache, next_layer = now, cache, index + 1
+        return extra <= surplus
+
+    return {m: partial(admit, i, cached[m], costs[m] - cached[m]) for i, m in enumerate(layers)}
+
+
+def _checkpoint_plan(config, layers, tokens, budget, device, live=None):
     retained = _activation_bytes(config, tokens)
     # Full caches: down/O, gate/up and attention Q/gate. Reserve an extra layer for backward.
     cache = 4 * tokens * (config.hidden_size + config.intermediate_size + config.head_dim * config.num_attention_heads)
@@ -500,14 +527,20 @@ def _checkpoint_plan(config, layers, tokens, budget, device):
     if not costs or (not qwen and any(len(selected.get(layer, ())) != len(_CACHE_ORDER) for layer in layers)):
         return [], selected
     cached = {layer: 2 * tokens * sum(p.out_features for p in projections) for layer, projections in selected.items()}
-    surplus = budget - retained - sum(cached.values())
+    surplus = initial = budget - retained - sum(cached.values())
     activations = []
     for layer in reversed(layers):
         extra = costs[layer] - cached.get(layer, 0)
         if extra <= surplus:
             surplus -= extra
             activations.append(layer)
-            selected.pop(layer, None)
+    if live is not None and not qwen and 0 < len(activations) < len(layers):
+        with torch.cuda.device(device):
+            if not torch.cuda.is_current_stream_capturing():
+                live.update(_live_admissions(layers, cached, costs, initial, device))
+                return [], selected
+    for layer in activations:
+        selected.pop(layer, None)
     return activations, selected
 
 
@@ -534,6 +567,7 @@ def _prepare(model, args, kwargs):
             # functools.wraps copies attributes. Retire the old plan without removing someone else's wrapper.
             installed.projections.clear()
             installed.activation = None
+            installed.admit = None
             if current is installed:
                 current = layer._gradient_checkpointing_func = installed.projection_checkpoint
         if (
@@ -576,10 +610,11 @@ def _prepare(model, args, kwargs):
     budget = _budget(model.config, tokens, inputs.device, plan)
     if budget <= 0:
         return
+    live = {}
     if plan is None and not qwen:
         selected = _plan(layers, tokens, budget, inputs.device)
     else:
-        activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device)
+        activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device, live)
         for layer in activations:
             module = layer.mlp
             if module.forward.__func__ is not _mlp_forward:
@@ -605,7 +640,7 @@ def _prepare(model, args, kwargs):
             if getattr(module.forward, "__func__", None) is _mlp_forward:
                 mlp = module
         layer._gradient_checkpointing_func = _selective_checkpoint(
-            layer._gradient_checkpointing_func, projections, replay_mlp=mlp
+            layer._gradient_checkpointing_func, projections, replay_mlp=mlp, admit=live.get(layer)
         )
 
 

@@ -271,9 +271,21 @@ def test_attention_plan_spends_only_remaining_budget_and_skips_unsafe_bases():
     assert plan(6 * 8 * 2) == {layer: [mlp]}
 
 
+def test_live_admission_charges_growth_but_never_credits_frees(monkeypatch):
+    layers = range(4)
+    samples = iter((100, 101, 116, 127, 80))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: next(samples))
+    # Each switch needs 20 beyond its prepaid 10-byte cache. After the
+    # first switch only 5 extra bytes were retained, so a second fits exactly.
+    admit = mlp_checkpoint._live_admissions(layers, [10] * 4, [30] * 4, 26, 0)
+    with pytest.raises(RuntimeError, match="decoder order"):
+        admit[1]()
+    assert [admit[i]() for i in layers] == [True, True, False, False]
+
+
 def test_prepare_preserves_a_wrapper_that_copied_checkpoint_attributes():
     original = partial(checkpoint, use_reentrant=False)
-    installed = mlp_checkpoint._selective_checkpoint(original, [nn.Linear(8, 8)])
+    installed = mlp_checkpoint._selective_checkpoint(original, [nn.Linear(8, 8)], admit=lambda: True)
 
     @wraps(installed)
     def outer(*args, **kwargs):
@@ -283,7 +295,7 @@ def test_prepare_preserves_a_wrapper_that_copied_checkpoint_attributes():
     model = SimpleNamespace(training=True, layers=[layer])
     mlp_checkpoint._prepare(model, (), {})
     assert layer._gradient_checkpointing_func is outer
-    assert not installed.projections
+    assert not installed.projections and installed.admit is None
     layer._gradient_checkpointing_func = installed
     mlp_checkpoint._prepare(model, (), {})
     assert layer._gradient_checkpointing_func is original

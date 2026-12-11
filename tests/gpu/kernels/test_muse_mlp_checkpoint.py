@@ -256,7 +256,14 @@ def _activation(device):
     def evaluate():
         torch.cuda.set_rng_state(rng, device)
         # Switch all-activation -> mixed -> all-projection with all three graphs live.
-        outputs = [model(input_ids=ids, labels=ids, use_cache=False) for _ in range(3)]
+        outputs = []
+        for i in range(3):
+            outputs.append(model(input_ids=ids, labels=ids, use_cache=False))
+            if i == 1 and hasattr(decoder.layers[0]._gradient_checkpointing_func, "admit"):
+                for j, layer in enumerate(decoder.layers):
+                    run = layer._gradient_checkpointing_func
+                    assert run.admit is None and (run.activation is layer.mlp) == (j == 0)
+                    assert len(run.projections) == (0 if j == 0 else len(mlp_checkpoint._CACHE_ORDER))
         results = [(o.logits.detach(), o.loss.detach(), torch.autograd.grad(o.loss, params)) for o in outputs]
         return results, torch.cuda.get_rng_state(device)
 
@@ -269,6 +276,8 @@ def _activation(device):
     mixed += 2 * mlp_checkpoint._activation_bytes(decoder.config, tokens)
     with (
         patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, mixed, contractions]),
+        # Exactly one live promotion regardless of the tiny model's allocator rounding.
+        patch.object(torch.cuda, "memory_allocated", side_effect=[0, 0] + [mixed] * (len(decoder.layers) - 1)),
         patch.object(rounded_swiglu._swiglu, "run", wraps=rounded_swiglu._swiglu.run) as kernel,
     ):
         actual = evaluate()
