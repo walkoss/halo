@@ -36,7 +36,7 @@ from halo.kernels import selected_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
-from halo.models.lora_projection import _CachedProjection, _projection_pass
+from halo.models.lora_projection import _CachedProjection, _down_input, _projection_pass, _shared_inputs
 
 _DECODER_FORWARDS = tuple(
     (cls, cls.forward)
@@ -297,6 +297,17 @@ def _has_plain_silu(act):
     )
 
 
+def _rounded_down(down, gate, up, remat):
+    gated = RoundedSwiGLU.apply(gate, up)
+    if not remat:
+        return down(gated)
+    scope = _down_input.set((down, gated, gate, up))
+    try:
+        return down(gated)
+    finally:
+        _down_input.reset(scope)
+
+
 def _mlp_forward(self, x):
     state = _activation_pass.get()
     native = getattr(self, "_checkpoint_mlp_forward", type(self).forward)
@@ -318,13 +329,13 @@ def _mlp_forward(self, x):
     if native is swiglu.LigerSwiGLUMLP.forward:
         return self.down_proj(boundary(_liger_activation, gate, up))
     if muse and supports_rounded_swiglu(gate, up):
-        return self.down_proj(RoundedSwiGLU.apply(gate, up))
+        return _rounded_down(self.down_proj, gate, up, boundary is not None and bool(_shared_inputs.get()))
     if boundary is None:
         return self.down_proj(_gated_activation(self.act_fn, gate, up))
     return self.down_proj(boundary(_gated_activation, self.act_fn, gate, up))
 
 
-def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=None, admit=None):
+def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=None, admit=None, shared=()):
     @wraps(original)
     def run(function, *args, **kwargs):
         current = owner()
@@ -336,9 +347,11 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
                 projections.clear()
         if (mlp := current.activation) is not None:
             token = _activation_pass.set((mlp, original))
+            scope = _shared_inputs.set(shared)
             try:
                 return function(*args, **kwargs)
             finally:
+                _shared_inputs.reset(scope)
                 _activation_pass.reset(token)
         queues = {projection: deque() for projection in projections}
         passes = iter(((queues, False), (queues, True)))
@@ -639,8 +652,12 @@ def _prepare(model, args, kwargs):
                 module.forward = MethodType(_mlp_forward, module)
             if getattr(module.forward, "__func__", None) is _mlp_forward:
                 mlp = module
+        shared = ()
+        if layer in live and mlp is not None:
+            attn = layer.self_attn
+            shared = (attn.q_proj, attn.k_proj, attn.v_proj, mlp.gate_proj, mlp.up_proj)
         layer._gradient_checkpointing_func = _selective_checkpoint(
-            layer._gradient_checkpointing_func, projections, replay_mlp=mlp, admit=live.get(layer)
+            layer._gradient_checkpointing_func, projections, replay_mlp=mlp, admit=live.get(layer), shared=shared
         )
 
 

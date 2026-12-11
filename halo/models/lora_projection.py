@@ -9,9 +9,12 @@ from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.nn.modules import module
 
-from halo.kernels.lora_projection import LoraProjection
+from halo.kernels.lora_projection import LoraProjection, shared_dropout_projection, warm_packed_dropout
 
 _projection_pass = ContextVar("projection_pass", default=None)
+_shared_inputs = ContextVar("shared_inputs", default=())
+_down_input = ContextVar("down_input", default=None)
+_LINEAR_FORWARD, _DROPOUT_FORWARD = nn.Linear.forward, nn.Dropout.forward
 
 
 class _CachedProjection(NamedTuple):
@@ -101,7 +104,34 @@ def _forward(self, x, *args, **kwargs):
         base = self.base_layer(x, tuned=True)
     else:
         base = self.base_layer(x)
-    hidden = a(dropout(self._cast_input_dtype(x, a.weight.dtype)))
+    inputs = self._cast_input_dtype(x, a.weight.dtype)
+    down = _down_input.get()
+    remat = down is not None and down[0] is self and down[1] is x and x._version == 0
+    if (
+        state is None
+        and (remat or self in _shared_inputs.get())
+        and inputs is x
+        and _is_dense_bf16(x)
+        and x.ndim == 3
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and type(dropout) is nn.Dropout
+        and dropout.training
+        and type(dropout.p) is float
+        and 0 < dropout.p < 1
+        and _adapter_stamp(self, a, b, dropout, scale) is not None
+        and a.weight.shape == (64, x.size(-1))
+        and 0 < x.numel() < 2**31
+        and x.numel() % 1024 == 0
+        and nn.Linear.forward is _LINEAR_FORWARD
+        and nn.Dropout.forward is _DROPOUT_FORWARD
+        and a._compiled_call_impl is None
+        and dropout._compiled_call_impl is None
+        and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+    ):
+        hidden = shared_dropout_projection(x, a.weight, dropout.p, *(down[2:] if remat else ()))
+    else:
+        hidden = a(dropout(inputs))
     if (
         not (module._global_forward_hooks or module._global_forward_pre_hooks)
         and not (module._global_backward_hooks or module._global_backward_pre_hooks)
@@ -125,7 +155,7 @@ def _forward(self, x, *args, **kwargs):
 
 
 def install_lora_projection(model: nn.Module) -> None:
-    """Warm one shape-independent kernel before binding eligible PEFT linears."""
+    """Warm the shape-independent kernels before binding eligible PEFT linears."""
     warmed = False
     for linear in model.modules():
         if type(linear) is not Linear or "forward" in vars(linear):
@@ -135,6 +165,7 @@ def install_lora_projection(model: nn.Module) -> None:
                 if not warmed:
                     with torch.no_grad():
                         h = b.weight.new_zeros((64, 64))
+                        warm_packed_dropout(h)
                         LoraProjection.apply(h.new_zeros((64, 128)), h, b.weight[:128], 2.0)
                     warmed = True
                 linear.forward = MethodType(_forward, linear)

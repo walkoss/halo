@@ -9,12 +9,17 @@ _BLOCK = 512
 
 
 @triton.jit
+def _rounded_silu(x):
+    denom = 1.0 + exp(-x)
+    return tl.div_rn(x, denom).to(tl.bfloat16), denom
+
+
+@triton.jit
 def _swiglu(Gate, Up, Dy, Out, Dup, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(Gate + i).to(tl.float32)
     up = tl.load(Up + i)
-    denom = 1.0 + exp(-x)
-    activated = tl.div_rn(x, denom).to(tl.bfloat16)
+    activated, denom = _rounded_silu(x)
     if Dy is None:
         out = activated * up
     else:

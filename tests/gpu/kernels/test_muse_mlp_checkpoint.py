@@ -274,7 +274,17 @@ def _activation(device):
     caches = mlp_checkpoint._plan(decoder.layers[:-1], tokens, 1 << 30, ids.device)
     mixed = 2 * tokens * (sum(p.out_features for ps in caches.values() for p in ps) + 7 * config.r)
     mixed += 2 * mlp_checkpoint._activation_bytes(decoder.config, tokens)
+    rounded_down = mlp_checkpoint._rounded_down
+    scopes = []
+
+    def inspect(down, gate, up, remat):
+        shared = mlp_checkpoint._shared_inputs.get()
+        assert remat == bool(shared)
+        scopes.append(shared)
+        return rounded_down(down, gate, up, remat)
+
     with (
+        patch.object(mlp_checkpoint, "_rounded_down", inspect),
         patch.object(mlp_checkpoint, "_budget", side_effect=[1 << 30, mixed, contractions]),
         # Exactly one live promotion regardless of the tiny model's allocator rounding.
         patch.object(torch.cuda, "memory_allocated", side_effect=[0, 0] + [mixed] * (len(decoder.layers) - 1)),
@@ -286,6 +296,12 @@ def _activation(device):
         forwards = sum(call.args[2] is None for call in kernel.call_args_list)
         assert forwards == 3 * layers + (layers - 1) + layers
         assert kernel.call_count - forwards == 3 * layers
+        # At just 64 tokens, only the first mixed layer may pack, never the
+        # preceding all-activation graph, cached layers or their replays.
+        attn, mlp = decoder.layers[0].self_attn, decoder.layers[0].mlp
+        assert [i for i, scope in enumerate(scopes) if scope] == [layers]
+        assert scopes[layers] == (attn.q_proj, attn.k_proj, attn.v_proj, mlp.gate_proj, mlp.up_proj)
+        assert not mlp_checkpoint._shared_inputs.get() and mlp_checkpoint._down_input.get() is None
         assert mlp_checkpoint._activation_pass.get() is None
     for layer in decoder.layers:
         assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None

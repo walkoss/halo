@@ -2,6 +2,7 @@
 
 from functools import partial
 from types import MethodType
+from unittest.mock import patch
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -9,6 +10,7 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
+from halo.kernels.lora_projection import _apply_mask, _pack_mask, _restore_dropout, shared_dropout_projection
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
@@ -28,6 +30,119 @@ def _compare(layer, stock, x, fused):
     assert torch.equal(final, torch.cuda.get_rng_state())
     for got, want in zip((actual, *grads), (expected, *reference), strict=True):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+def _mask_gradients(x, weight):
+    patterns = torch.arange(256, device=x.device)
+    lanes = (patterns[:, None] >> torch.arange(8, device=x.device)) & 1
+    mask = lanes.bool().flatten()
+    assert torch.equal(_pack_mask(mask), patterns.byte())
+    assert torch.equal(_pack_mask(mask.repeat(3)), patterns.byte().repeat(3))
+    bits = torch.arange(65536, device=x.device).short().view(torch.bfloat16)
+    bits = torch.where(bits.isfinite(), bits, 0.0)
+    # The second probability puts the CUDA forward scale on a bf16 rounding tie,
+    # whereas the native gradient scale lies just below it.
+    for p in (0.05, 0.011582952964919402, 0.37, 0.91):
+        dropped, mask = torch.native_dropout(bits, p, True)
+        packed = _pack_mask(mask)
+        assert packed.dtype == torch.uint8 and packed.numel() * 8 == mask.numel()
+        restored = _restore_dropout(bits, packed, p)
+        assert torch.equal(dropped.view(torch.int16), restored.view(torch.int16))
+        up = torch.full_like(bits, -0.7734375)
+        gated = mlp_checkpoint.RoundedSwiGLU.apply(bits, up)
+        dropped_gate, gate_mask = torch.native_dropout(gated, p, True)
+        restored_gate = _restore_dropout(bits, _pack_mask(gate_mask), p, up)
+        assert torch.equal(dropped_gate.view(torch.int16), restored_gate.view(torch.int16))
+        scale = 1 / (1 - p)
+        dx = torch.ops.aten.native_dropout_backward(bits, mask, scale)
+        assert torch.equal(dx.view(torch.int16), _apply_mask(bits, packed, scale).view(torch.int16))
+        initial = torch.cuda.get_rng_state()
+
+        def derivatives(y):
+            first = torch.autograd.grad(y.square().sum(), (x, weight), create_graph=True)
+            second = torch.autograd.grad(sum(t.sum() for t in first), (x, weight))
+            return y, *first, *second
+
+        expected = derivatives(nn.functional.linear(nn.functional.dropout(x, p), weight))
+        final = torch.cuda.get_rng_state()
+        torch.cuda.set_rng_state(initial)
+        out = shared_dropout_projection(x, weight, p)
+        saved, packed, _, up = out.grad_fn.saved_tensors
+        assert up is None
+        assert saved.data_ptr() == x.data_ptr() and packed.numel() * 8 == x.numel()
+        assert saved.grad_fn.saved_tensors[0].data_ptr() == packed.data_ptr()
+        actual = derivatives(out)
+        assert torch.equal(final, torch.cuda.get_rng_state())
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+def _shared_dropout(layer, x):
+    run = mlp_checkpoint._selective_checkpoint(checkpoint, [], activation=layer, shared=(layer,))
+    params = (x, layer.lora_A["default"].weight, layer.lora_B["default"].weight)
+    initial = torch.cuda.get_rng_state()
+
+    def evaluate(forward):
+        outputs = [forward(x) for _ in range(2)]
+        grads = [torch.autograd.grad(y.square().sum(), params) for y in reversed(outputs)]
+        return [t.view(torch.int16) for t in (*outputs, *grads[0], *grads[1])]
+
+    expected = evaluate(layer)
+    final = torch.cuda.get_rng_state()
+    torch.cuda.set_rng_state(initial)
+    with patch("halo.models.lora_projection.shared_dropout_projection", wraps=shared_dropout_projection) as replay:
+        actual = evaluate(partial(run, layer))
+        assert replay.call_count == 2
+        assert torch.equal(final, torch.cuda.get_rng_state())
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        with layer.lora_dropout["default"].register_forward_hook(lambda *_: None):
+            run(layer, x)
+        with patch.object(layer.lora_A["default"], "forward", wraps=layer.lora_A["default"].forward) as custom:
+            run(layer, x)
+            custom.assert_called_once()
+        layer(x)
+        assert replay.call_count == 2
+    _mask_gradients(x, params[1])
+    _down_dropout(layer, x, params)
+
+
+def _down_dropout(layer, gate, params):
+    up = torch.randn_like(gate, requires_grad=True)
+    params = (*params, up)
+    initial = torch.cuda.get_rng_state()
+
+    def evaluate(remat):
+        outputs = [mlp_checkpoint._rounded_down(layer, gate, up, remat) for _ in range(2)]
+        first = torch.autograd.grad(outputs[1].square().sum(), params, create_graph=True)
+        second = torch.autograd.grad(sum(t.sum() for t in first), params)
+        ordinary = torch.autograd.grad(outputs[0].square().sum(), params)
+        return [t.view(torch.int16) for t in (*outputs, *first, *second, *ordinary)]
+
+    def inspect(x, weight, p, g, u):
+        out = shared_dropout_projection(x, weight, p, g, u)
+        saved, packed, _, other = out.grad_fn.saved_tensors
+        assert saved.data_ptr() == gate.data_ptr() != x.data_ptr()
+        assert other.data_ptr() == up.data_ptr() and packed.numel() * 8 == x.numel()
+        return out
+
+    expected = evaluate(False)
+    final = torch.cuda.get_rng_state()
+    torch.cuda.set_rng_state(initial)
+    with patch("halo.models.lora_projection.shared_dropout_projection", side_effect=inspect) as fused:
+        torch.testing.assert_close(evaluate(True), expected, atol=0, rtol=0)
+        assert torch.equal(final, torch.cuda.get_rng_state())
+        with layer.register_forward_pre_hook(lambda _, args: (args[0].neg(),)):
+            mlp_checkpoint._rounded_down(layer, gate, up, True)
+        assert fused.call_count == 2 and mlp_checkpoint._down_input.get() is None
+    out = mlp_checkpoint._rounded_down(layer, gate, up, True)
+    with torch.no_grad():
+        up.add_(1)
+    try:
+        torch.autograd.grad(out.sum(), params[1])
+    except RuntimeError as exc:
+        assert "modified by an inplace operation" in str(exc)
+    else:
+        raise AssertionError("Down adapter accepted a mutated expansion")
 
 
 def _selective_replay(layer, stock, x):
@@ -86,6 +201,7 @@ def run(ctx):
         if width == 4096:
             record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
+            record_check(checks, "shared_dropout", partial(_shared_dropout, layer, x))
             with nn.modules.module.register_module_forward_hook(
                 lambda m, _, y: -y if m is layer.lora_B["default"] else None
             ):
