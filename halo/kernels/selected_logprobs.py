@@ -47,9 +47,13 @@ def logprob_peaks(logits, logps):
     return torch.cat((maximum.float(), logps.gather(1, index)), dim=1)
 
 
+def warmed_for(device, vocab):
+    return (device, vocab) in _warmed
+
+
 def has_warmed_logprobs(logits, indices):
     return (
-        (logits.device, logits.size(1)) in _warmed
+        warmed_for(logits.device, logits.size(1))
         and logits.dtype == torch.bfloat16
         and indices.dtype == torch.long
         and all(x.is_contiguous() and not x.is_neg() and x.data_ptr() % 16 == 0 for x in (logits, indices))

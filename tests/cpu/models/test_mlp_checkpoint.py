@@ -319,6 +319,12 @@ def test_loss_switch_tracks_activation_size_not_weight_size(monkeypatch):
         assert plan.compact == (tokens == 16)
         assert (budget > native) == plan.compact
 
+    monkeypatch.setattr(mlp_checkpoint.selected_logprobs, "warmed_for", lambda device, vocab: True)
+    for tokens in (1, 8):
+        plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, tokens))
+        mlp_checkpoint._budget(config, tokens, 0, plan)
+        assert plan.compact == (tokens == 8)  # Single-row scratch exceeds the savings.
+
 
 def test_budget_prioritizes_contractions_and_reprices_longer_rows():
     layers = [nn.Module(), nn.Module()]
