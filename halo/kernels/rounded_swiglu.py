@@ -41,7 +41,13 @@ class RoundedSwiGLU(torch.autograd.Function):
     def backward(ctx, dy):
         gate, up = ctx.saved_tensors
         # Saved-tensor hooks may unpack a different layout. Higher derivatives need an autograd graph.
-        if torch.is_grad_enabled() or not supports_rounded_swiglu(gate, up):
+        if torch.is_grad_enabled():
+            # Native SiLU has a separate differentiable backward. aten.silu_backward has no derivative.
+            x = gate.view_as(gate)
+            activated = torch.nn.functional.silu(x)
+            dg = torch.autograd.grad(activated, x, dy * up, create_graph=True)[0] if x.requires_grad else None
+            return dg, dy * activated
+        if not supports_rounded_swiglu(gate, up):
             return torch.ops.aten.silu_backward(dy * up, gate), dy * torch.nn.functional.silu(gate)
         dy = dy.resolve_neg().contiguous()
         if dy.storage_offset() % 8:

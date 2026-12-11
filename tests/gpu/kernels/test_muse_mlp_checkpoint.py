@@ -221,7 +221,17 @@ def _rounded_gate(device):
             assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     higher = torch.autograd.grad(out, (gate, up), dy, create_graph=True)
     assert all(g.requires_grad for g in higher)
-    torch.testing.assert_close(higher, expected, rtol=0, atol=0)
+    reference = torch.autograd.grad(torch.nn.functional.silu(gate) * up, (gate, up), dy, create_graph=True)
+    torch.testing.assert_close(higher, reference, rtol=0, atol=0)
+    x, y = (torch.randn_like(up, requires_grad=True) for _ in range(2))
+
+    def curvature(output):
+        first = torch.autograd.grad(output, (x, y), dy, create_graph=True)
+        return torch.autograd.grad(sum(t.sum() for t in first), (x, y))
+
+    torch.testing.assert_close(
+        curvature(RoundedSwiGLU.apply(x, y)), curvature(torch.nn.functional.silu(x) * y), rtol=0, atol=0
+    )
     for projection in (gate, up):
         out = RoundedSwiGLU.apply(gate, up)
         with torch.no_grad():
