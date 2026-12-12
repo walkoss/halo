@@ -6,7 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.rounded_swiglu import _rounded_silu, supports_rounded_swiglu
+from halo.kernels.layout import aligned_rows
+from halo.kernels.rounded_swiglu import rounded_silu, supports_rounded_swiglu
 
 
 @triton.jit
@@ -39,7 +40,7 @@ def _masked_scale(X, Packed, Out, scale, Up):
     keep = ((bits >> (i % 8)) & 1).to(tl.float32)
     x = tl.load(X + i).to(tl.float32)
     if Up is not None:
-        activated, _ = _rounded_silu(x)
+        activated, _ = rounded_silu(x)
         x = (activated * tl.load(Up + i)).to(tl.bfloat16).to(tl.float32)
     # Multiply before scaling: preserve signed zero and avoid overflow on dropped lanes.
     tl.store(Out + i, (x * keep * scale).to(tl.bfloat16))
@@ -72,6 +73,15 @@ def warm_packed_dropout(x):
     _apply_mask(x, packed, 2.0, x)
 
 
+def _require_saved(t, shape, device, dtype=torch.bfloat16):
+    # Unpack hooks may preserve values without preserving the flat, aligned kernel layout.
+    if t.shape != shape or t.device != device or t.dtype != dtype or t.layout != torch.strided:
+        raise RuntimeError(
+            f"LoRA saved tensor hooks must restore a strided {dtype} tensor of shape {shape} on {device}"
+        )
+    return aligned_rows(t)
+
+
 class _PackedDropout(torch.autograd.Function):
     """Keep the gradient edge to x but borrow gate storage for down projections."""
 
@@ -84,16 +94,14 @@ class _PackedDropout(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (packed,) = ctx.saved_tensors
+        packed = _require_saved(packed, (grad.numel() // 8,), grad.device, torch.uint8)
         if torch.is_grad_enabled():
             # PyTorch's differentiable dropout backward rounds the scaled mask first.
             shifts = torch.arange(8, dtype=torch.uint8, device=grad.device)
             mask = ((packed[:, None] >> shifts) & 1).view_as(grad)
             dx = grad * (mask.to(grad.dtype) * ctx.scale)
         else:
-            grad = grad.resolve_neg().contiguous()
-            if grad.storage_offset() % 8:
-                grad = grad.clone()
-            dx = _apply_mask(grad, packed, ctx.scale)
+            dx = _apply_mask(aligned_rows(grad), packed, ctx.scale)
         return dx, None, None, None
 
 
@@ -133,12 +141,18 @@ class _SharedDropoutProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, dropped, x, mask, weight, p, up):
         ctx.save_for_backward(x, mask, weight, up)
+        ctx.width = dropped.size(-1)
         ctx.p = p
         return torch.nn.functional.linear(dropped, weight)
 
     @staticmethod
     def backward(ctx, grad):
-        x, mask, weight, up = ctx.saved_tensors
+        edge, mask, weight, up = ctx.saved_tensors
+        x = _require_saved(edge, (*grad.shape[:-1], ctx.width), grad.device)
+        mask = _require_saved(mask, (x.numel() // 8,), grad.device, torch.uint8)
+        weight = _require_saved(weight, (grad.size(-1), ctx.width), grad.device)
+        if up is not None:
+            up = _require_saved(up, x.shape, grad.device)
         dw = None
         with torch.autocast("cuda", enabled=False):
             g = grad.reshape(-1, weight.size(0))
@@ -146,7 +160,7 @@ class _SharedDropoutProjection(torch.autograd.Function):
                 dropped = _restore_dropout(x, mask, ctx.p, up)
                 if torch.is_grad_enabled():
                     # Join dInput before masking, scaling and bf16 rounding.
-                    dropped = _Revalue.apply(x, dropped)
+                    dropped = _Revalue.apply(edge, dropped)
                 dw = g.T @ dropped.view(-1, weight.size(1))
                 del dropped
             dx = (g @ weight).view_as(x)
@@ -172,6 +186,8 @@ class LoraProjection(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         hidden, weight = ctx.saved_tensors
+        hidden = _require_saved(hidden, (*grad.shape[:-1], 64), grad.device)
+        weight = _require_saved(weight, (grad.size(-1), 64), grad.device)
         with torch.autocast("cuda", enabled=False):
             scaled = (grad * ctx.scale).reshape(-1, weight.size(0))
             dh = (scaled @ weight).view_as(hidden) if ctx.needs_input_grad[1] else None

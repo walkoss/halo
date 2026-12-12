@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from halo.kernels.layout import aligned_rows, has_row_layout
+
 _BLOCK = 1024
 
 _warmed = set()
@@ -28,11 +30,14 @@ def _backward(X, Index, Peaks, G, Out, V: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Out + offset, dx.to(tl.bfloat16), col < V)
 
 
-def selected_logprobs_backward(logits, indices, peaks, grad):
+def _row_input(x, name, shape, dtype, device):
+    if x.shape != shape or x.dtype != dtype or x.device != device or x.layout != torch.strided:
+        raise ValueError(f"Selected log-softmax backward requires strided {name}: {shape}, {dtype} on {device}.")
+    return aligned_rows(x)
+
+
+def _launch_backward(logits, indices, peaks, grad):
     out = torch.empty_like(logits)
-    grad = grad.resolve_neg().contiguous()
-    if grad.data_ptr() % 16:
-        grad = grad.clone()
     rows, vocab = logits.shape
     with torch.cuda.device(logits.device):
         _backward[(rows * triton.cdiv(vocab, _BLOCK),)](
@@ -51,12 +56,26 @@ def warmed_for(device, vocab):
     return (device, vocab) in _warmed
 
 
+def selected_logprobs_backward(logits, indices, peaks, grad):
+    device = grad.device
+    if logits.ndim != 2 or not warmed_for(device, logits.size(1)):
+        raise ValueError("Selected log-softmax backward requires a logits matrix with a warmed CUDA vocabulary.")
+    rows, vocab = logits.shape
+    return _launch_backward(
+        _row_input(logits, "logits", (rows, vocab), torch.bfloat16, device),
+        _row_input(indices, "indices", (rows, 1), torch.long, device),
+        _row_input(peaks, "peaks", (rows, 2), torch.float32, device),
+        _row_input(grad, "grad", (rows, 1), torch.float32, device),
+    )
+
+
 def has_warmed_logprobs(logits, indices):
     return (
         warmed_for(logits.device, logits.size(1))
         and logits.dtype == torch.bfloat16
         and indices.dtype == torch.long
-        and all(x.is_contiguous() and not x.is_neg() and x.data_ptr() % 16 == 0 for x in (logits, indices))
+        and has_row_layout(logits)
+        and has_row_layout(indices)
     )
 
 
@@ -73,7 +92,7 @@ def warm_selected_logprobs(device, vocab):
     logps = x.float().log_softmax(-1)
     upstream = torch.zeros_like(logps).scatter_(1, index, g)
     expected = torch.ops.aten._log_softmax_backward_data(upstream, logps, -1, torch.float32).bfloat16()
-    actual = selected_logprobs_backward(x, index, logprob_peaks(x, logps), g)
+    actual = _launch_backward(x, index, logprob_peaks(x, logps), g)
     if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
         raise RuntimeError("Selected log-softmax backward differs from native CUDA; unset HALO_MUSE_REPLAY.")
     _warmed.add((x.device, vocab))

@@ -58,6 +58,25 @@ def _row_backward(device):
         torch.autograd.grad(higher, x, direction), torch.autograd.grad(native, x, direction), rtol=0, atol=0
     )
 
+    def strided(t):
+        return t.new_empty((t.numel() * 2,))[::2].view_as(t).copy_(t)
+
+    def misaligned(t):
+        return t.new_empty((t.numel() + 1,))[1:].view_as(t).copy_(t)
+
+    def negative_view(t):
+        return torch._neg_view(-t)
+
+    rows = x[:11].detach().requires_grad_()
+    for unpack in (strided, misaligned, negative_view):
+        with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack):
+            got = mlp_checkpoint._SelectedLogprobs.apply(rows, i[:11], 11)
+        with patch.object(selected_logprobs, "_launch_backward", wraps=selected_logprobs._launch_backward) as launch:
+            dx = torch.autograd.grad(got, rows, g[:11])[0]
+        launch.assert_called_once()
+        assert all(t.data_ptr() % 16 == 0 for t in launch.call_args.args)
+        assert torch.equal(dx.view(torch.int16), native_first[:11].view(torch.int16)), unpack.__name__
+
     # Deterministic scatter-add can use indexed accumulation instead of CUDA atomics.
     deterministic = torch.are_deterministic_algorithms_enabled()
     warn = torch.is_deterministic_algorithms_warn_only_enabled()
@@ -278,7 +297,7 @@ def _activation(device):
     scopes = []
 
     def inspect(down, gate, up, remat):
-        shared = mlp_checkpoint._shared_inputs.get()
+        shared = mlp_checkpoint.ProjectionScope.shared.get()
         assert remat == bool(shared)
         scopes.append(shared)
         return rounded_down(down, gate, up, remat)
@@ -301,7 +320,7 @@ def _activation(device):
         attn, mlp = decoder.layers[0].self_attn, decoder.layers[0].mlp
         assert [i for i, scope in enumerate(scopes) if scope] == [layers]
         assert scopes[layers] == (attn.q_proj, attn.k_proj, attn.v_proj, mlp.gate_proj, mlp.up_proj)
-        assert not mlp_checkpoint._shared_inputs.get() and mlp_checkpoint._down_input.get() is None
+        assert not mlp_checkpoint.ProjectionScope.shared.get() and mlp_checkpoint.ProjectionScope.down.get() is None
         assert mlp_checkpoint._activation_pass.get() is None
     for layer in decoder.layers:
         assert layer.gradient_checkpointing and layer._gradient_checkpointing_func.activation is None

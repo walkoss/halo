@@ -1,10 +1,11 @@
 """Memory-budgeted decoder checkpoints for dense LoRA on one device."""
 
+import sys
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
-from types import MethodType
+from types import FunctionType, MethodType
 from weakref import ref
 
 import torch
@@ -36,7 +37,22 @@ from halo.kernels import selected_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
-from halo.models.lora_projection import _CachedProjection, _down_input, _projection_pass, _shared_inputs
+from halo.models.lora_projection import CachedProjection, ProjectionScope
+
+
+def _stock_forward(cls):
+    # A pre-import wrapper can copy the method's metadata, but not its code origin via wraps.
+    forward = vars(cls).get("forward")
+    if (
+        isinstance(forward, FunctionType)
+        and not hasattr(forward, "__wrapped__")
+        and forward.__module__ == cls.__module__
+        and forward.__qualname__ == forward.__code__.co_qualname == f"{cls.__qualname__}.forward"
+        and forward.__code__.co_filename == getattr(sys.modules.get(cls.__module__), "__file__", None)
+    ):
+        return forward
+    return None
+
 
 _DECODER_FORWARDS = tuple(
     (cls, cls.forward)
@@ -45,8 +61,8 @@ _DECODER_FORWARDS = tuple(
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
 )
-_MUSE_MLP_FORWARD = MuseGlimmerTextMLP.forward
-_SILU_FORWARD = SiLUActivation.forward
+_MUSE_MLP_FORWARD = _stock_forward(MuseGlimmerTextMLP)
+_SILU_FORWARD = _stock_forward(SiLUActivation)
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
 _CACHE_ORDER = (
     ("mlp", "down_proj"),
@@ -218,7 +234,7 @@ class _ProjectionReplay(TorchDispatchMode):
 
 
 def _linear(self, input, *, tuned=False):
-    state = _projection_pass.get()
+    state = ProjectionScope.replay.get()
     if state is None or (queue := state[0].get(self)) is None:
         return nn.Linear.forward(self, input)
     weight = self.weight
@@ -237,7 +253,7 @@ def _linear(self, input, *, tuned=False):
     )
     if not state[1]:
         out = nn.Linear.forward(self, input)
-        queue.append(_CachedProjection(out.detach(), out._version, weight, weight._version) if supported else None)
+        queue.append(CachedProjection(out.detach(), out._version, weight, weight._version) if supported else None)
         return out
     if not queue:
         raise RuntimeError("Unexpected extra projection during checkpoint replay")
@@ -301,11 +317,11 @@ def _rounded_down(down, gate, up, remat):
     gated = RoundedSwiGLU.apply(gate, up)
     if not remat:
         return down(gated)
-    scope = _down_input.set((down, gated, gate, up))
+    scope = ProjectionScope.down.set((down, gated, gate, up))
     try:
         return down(gated)
     finally:
-        _down_input.reset(scope)
+        ProjectionScope.down.reset(scope)
 
 
 def _mlp_forward(self, x):
@@ -329,7 +345,7 @@ def _mlp_forward(self, x):
     if native is swiglu.LigerSwiGLUMLP.forward:
         return self.down_proj(boundary(_liger_activation, gate, up))
     if muse and supports_rounded_swiglu(gate, up):
-        return _rounded_down(self.down_proj, gate, up, boundary is not None and bool(_shared_inputs.get()))
+        return _rounded_down(self.down_proj, gate, up, boundary is not None and bool(ProjectionScope.shared.get()))
     if boundary is None:
         return self.down_proj(_gated_activation(self.act_fn, gate, up))
     return self.down_proj(boundary(_gated_activation, self.act_fn, gate, up))
@@ -347,11 +363,11 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
                 projections.clear()
         if (mlp := current.activation) is not None:
             token = _activation_pass.set((mlp, original))
-            scope = _shared_inputs.set(shared)
+            scope = ProjectionScope.shared.set(shared)
             try:
                 return function(*args, **kwargs)
             finally:
-                _shared_inputs.reset(scope)
+                ProjectionScope.shared.reset(scope)
                 _activation_pass.reset(token)
         queues = {projection: deque() for projection in projections}
         passes = iter(((queues, False), (queues, True)))
@@ -360,13 +376,13 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
 
         def forward(*inputs, **options):
             # A second backward on a retained graph has already consumed the cache.
-            token = _projection_pass.set(next(passes, None))
+            token = ProjectionScope.replay.set(next(passes, None))
             scope = _activation_pass.set(whole)
             try:
                 return function(*inputs, **options)
             finally:
                 _activation_pass.reset(scope)
-                _projection_pass.reset(token)
+                ProjectionScope.replay.reset(token)
 
         return original(forward, *args, **kwargs)
 
@@ -460,6 +476,8 @@ def _activation_costs(config, layers, tokens, retained):
     ):
         return None
     qwen = config.model_type == "qwen3"
+    if not qwen and MuseGlimmerTextMLP.forward is not _MUSE_MLP_FORWARD:
+        return None
     costs = dict.fromkeys(layers, retained)
     for layer in layers:
         if type(layer) is not (Qwen3DecoderLayer if qwen else MuseGlimmerTextDecoderLayer) or "forward" in vars(layer):
@@ -646,6 +664,7 @@ def _prepare(model, args, kwargs):
             type(layer) is MuseGlimmerTextDecoderLayer
             and "forward" not in vars(layer)
             and type(layer.mlp) is MuseGlimmerTextMLP
+            and MuseGlimmerTextMLP.forward is _MUSE_MLP_FORWARD
         ):
             module = layer.mlp
             if "forward" not in vars(module):

@@ -16,6 +16,24 @@ from halo.models.centered_rms_norm import apply_centered_rms_norm
 from tests.common.harness import gpu_test_main, record_check
 
 
+def _strided(t):
+    return torch.stack((t, t), dim=-1)[..., 1]
+
+
+def _saved_norm(norm, stock, x):
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+    with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, _strided):
+        out = norm(x)
+    torch.testing.assert_close(torch.autograd.grad(out, x, dy), torch.autograd.grad(stock(x), x, dy), rtol=0, atol=0)
+
+    def curvature(fn):
+        (dx,) = torch.autograd.grad(fn(x), x, dy, create_graph=True)
+        return torch.autograd.grad(dx, x, dy)
+
+    torch.testing.assert_close(curvature(norm), curvature(stock), rtol=0, atol=0)
+
+
 def _compare(norm, stock, x, *, fused, dy=None):
     x.requires_grad_()
     inputs = (x, *(p for p in norm.parameters() if p.requires_grad))
@@ -60,6 +78,9 @@ def _compare_rotary(device, stock, batches, trainable):
         assert (type(got.grad_fn) is type(want.grad_fn)) == trainable
         torch.testing.assert_close(got, want, rtol=0, atol=0, check_stride=True)
     if not trainable:
+        with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, _strided):
+            restored = modeling_muse_glimmer.apply_rotary_pos_emb(q, k, cos, sin)
+        torch.testing.assert_close(torch.autograd.grad(restored, inputs, dy), reference, rtol=0, atol=0)
         for i in range(2):
             grads = torch.autograd.grad(actual[i], inputs, dy[i], retain_graph=True, allow_unused=True)
             assert grads[1 - i] is None
@@ -86,6 +107,7 @@ def run(ctx):
         x = torch.randn(2, 17, width, device=ctx.device, dtype=torch.bfloat16)
         record_check(checks, f"{width}_trainable", partial(compare, x, fused=False))
         norm.requires_grad_(False)
+        record_check(checks, f"{width}_saved", partial(_saved_norm, norm, stock, x.detach()))
         record_check(checks, f"{width}_frozen", partial(compare, x, fused=True))
         # At small magnitudes the configured epsilon materially affects both passes.
         short = x.detach()[:1, :16] * 0.01

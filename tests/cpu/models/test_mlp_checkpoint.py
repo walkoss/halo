@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """Frozen projections replay while adapter gradients and checkpoint boundaries stay intact."""
 
+import runpy
+import sys
 from functools import partial, wraps
 from types import MethodType, SimpleNamespace
 
@@ -191,6 +193,26 @@ def test_qwen3_budget_selects_only_eligible_activation_boundaries(monkeypatch):
         assert plan(first) == ([], {})
     monkeypatch.setattr(layers[0].mlp, "forward", lambda x: x)
     assert plan(first) == ([], {})
+
+
+@pytest.mark.parametrize("cls", [mlp_checkpoint.MuseGlimmerTextMLP, mlp_checkpoint.SiLUActivation])
+def test_preimport_forward_with_copied_metadata_is_not_stock(monkeypatch, cls):
+    @wraps(cls.forward)
+    def custom(self, x):
+        return x + 1
+
+    del custom.__wrapped__  # Metadata alone must not authorize replacing the forward.
+    stand_in = type(cls.__name__, (nn.Module,), {"__module__": cls.__module__, "forward": custom})
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[cls.__module__], cls.__name__, stand_in)
+        loaded = SimpleNamespace(**runpy.run_path(mlp_checkpoint.__file__))
+
+    module = stand_in()
+    if cls is mlp_checkpoint.SiLUActivation:
+        assert not loaded._has_plain_silu(module)
+    else:
+        run = loaded._selective_checkpoint(checkpoint, [], activation=module)
+        assert run(loaded._mlp_forward, module, 2) == 3
 
 
 def test_activation_boundary_recomputes_silu_but_not_dropout(monkeypatch):

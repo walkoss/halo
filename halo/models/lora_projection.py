@@ -11,13 +11,18 @@ from torch.nn.modules import module
 
 from halo.kernels.lora_projection import LoraProjection, shared_dropout_projection, warm_packed_dropout
 
-_projection_pass = ContextVar("projection_pass", default=None)
-_shared_inputs = ContextVar("shared_inputs", default=())
-_down_input = ContextVar("down_input", default=None)
 _LINEAR_FORWARD, _DROPOUT_FORWARD = nn.Linear.forward, nn.Dropout.forward
 
 
-class _CachedProjection(NamedTuple):
+class ProjectionScope:
+    """Context-local state shared by a checkpoint boundary and its projection calls."""
+
+    replay = ContextVar("projection_pass", default=None)
+    shared = ContextVar("shared_inputs", default=())
+    down = ContextVar("down_input", default=None)
+
+
+class CachedProjection(NamedTuple):
     out: torch.Tensor
     version: int
     weight: nn.Parameter
@@ -94,7 +99,7 @@ def _forward(self, x, *args, **kwargs):
     if not _supports_projection(b) or type(scale) is not float:
         return Linear.forward(self, x)
     dropout = self.lora_dropout[name]
-    state = _projection_pass.get()
+    state = ProjectionScope.replay.get()
     queue = state[0].get(self.base_layer) if state else None
     entry = queue[0] if queue and state[1] else None
     replay = entry is not None and entry.adapter is not None
@@ -105,11 +110,11 @@ def _forward(self, x, *args, **kwargs):
     else:
         base = self.base_layer(x)
     inputs = self._cast_input_dtype(x, a.weight.dtype)
-    down = _down_input.get()
+    down = ProjectionScope.down.get()
     remat = down is not None and down[0] is self and down[1] is x and x._version == 0
     if (
         state is None
-        and (remat or self in _shared_inputs.get())
+        and (remat or self in ProjectionScope.shared.get())
         and inputs is x
         and _is_dense_bf16(x)
         and x.ndim == 3

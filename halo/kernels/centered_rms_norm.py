@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.layout import aligned_rows
+
 
 @triton.jit
 def _row_sum(v, BLOCK: tl.constexpr, ROWS: tl.constexpr):
@@ -92,11 +94,17 @@ class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, weight, mean = ctx.saved_tensors
-        dy = dy.resolve_neg().contiguous()
-        if dy.storage_offset() % 8:
-            dy = dy.clone()
-        power = None if mean is None else mean.pow(-1.5)
-        return _launch(x, weight, ctx.eps, power, dy), None, None
+        if torch.is_grad_enabled():
+            source = x.view_as(x)
+            rows = source.float()
+            moment = rows.square().mean(-1, keepdim=True) + ctx.eps
+            value = rows * (moment.pow(-0.5) if weight is None else moment.rsqrt())
+            if weight is not None:
+                value = value * (1.0 + weight.float())
+            return torch.autograd.grad(value.to(x.dtype), source, dy, create_graph=True)[0], None, None
+        scale = None if weight is None else aligned_rows(weight)
+        power = None if mean is None else aligned_rows(mean).pow(-1.5)
+        return _launch(aligned_rows(x), scale, ctx.eps, power, aligned_rows(dy)), None, None
 
 
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:

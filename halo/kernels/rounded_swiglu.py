@@ -5,11 +5,13 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import exp
 
+from halo.kernels.layout import aligned_rows
+
 _BLOCK = 512
 
 
 @triton.jit
-def _rounded_silu(x):
+def rounded_silu(x):
     denom = 1.0 + exp(-x)
     return tl.div_rn(x, denom).to(tl.bfloat16), denom
 
@@ -19,7 +21,7 @@ def _swiglu(Gate, Up, Dy, Out, Dup, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(Gate + i).to(tl.float32)
     up = tl.load(Up + i)
-    activated, denom = _rounded_silu(x)
+    activated, denom = rounded_silu(x)
     if Dy is None:
         out = activated * up
     else:
@@ -54,9 +56,7 @@ class RoundedSwiGLU(torch.autograd.Function):
             return dg, dy * activated
         if not supports_rounded_swiglu(gate, up):
             return torch.ops.aten.silu_backward(dy * up, gate), dy * torch.nn.functional.silu(gate)
-        dy = dy.resolve_neg().contiguous()
-        if dy.storage_offset() % 8:
-            dy = dy.clone()
+        dy = aligned_rows(dy)
         dg, du = torch.empty_like(gate), torch.empty_like(up)
         with torch.cuda.device(gate.device):
             _swiglu[(gate.numel() // _BLOCK,)](gate, up, dy, dg, du, _BLOCK)

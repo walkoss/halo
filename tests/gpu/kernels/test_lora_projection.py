@@ -10,7 +10,13 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
-from halo.kernels.lora_projection import _apply_mask, _pack_mask, _restore_dropout, shared_dropout_projection
+from halo.kernels.lora_projection import (
+    LoraProjection,
+    _apply_mask,
+    _pack_mask,
+    _restore_dropout,
+    shared_dropout_projection,
+)
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
@@ -77,6 +83,41 @@ def _mask_gradients(x, weight):
             assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
+def _saved_layouts(layer, gate):
+    up = torch.randn_like(gate, requires_grad=True)
+    a, b = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    initial = torch.cuda.get_rng_state()
+
+    def strided(t):
+        if t.ndim == 1:
+            return torch.stack((t, t), dim=-1)[:, 0]
+        return t.transpose(0, 1).contiguous().transpose(0, 1)
+
+    def offset(t):
+        return t.new_empty(t.numel() + 1)[1:].view_as(t).copy_(t)
+
+    def negative(t):
+        return torch._neg_view(-t) if t.is_floating_point() else t
+
+    def evaluate(remat, unpack):
+        torch.cuda.set_rng_state(initial)
+        params = (gate, a, b, up) if remat else (gate, a, b)
+        x = mlp_checkpoint.RoundedSwiGLU.apply(gate, up) if remat else gate
+        with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack):
+            h = shared_dropout_projection(x, a, 0.05, *((gate, up) if remat else ()))
+            y = LoraProjection.apply(torch.zeros_like(x), h, b, 2.0)
+        loss = y.square().sum()
+        ordinary = torch.autograd.grad(loss, params, retain_graph=True)
+        first = torch.autograd.grad(loss, params, create_graph=True)
+        second = torch.autograd.grad(sum(t.sum() for t in first), params)
+        return [t.view(torch.int16) for t in (*ordinary, *first, *second)]
+
+    for remat in (False, True):
+        expected = evaluate(remat, lambda t: t)
+        for unpack in (strided, offset, negative):
+            torch.testing.assert_close(evaluate(remat, unpack), expected, atol=0, rtol=0)
+
+
 def _shared_dropout(layer, x):
     run = mlp_checkpoint._selective_checkpoint(checkpoint, [], activation=layer, shared=(layer,))
     params = (x, layer.lora_A["default"].weight, layer.lora_B["default"].weight)
@@ -133,7 +174,7 @@ def _down_dropout(layer, gate, params):
         assert torch.equal(final, torch.cuda.get_rng_state())
         with layer.register_forward_pre_hook(lambda _, args: (args[0].neg(),)):
             mlp_checkpoint._rounded_down(layer, gate, up, True)
-        assert fused.call_count == 2 and mlp_checkpoint._down_input.get() is None
+        assert fused.call_count == 2 and mlp_checkpoint.ProjectionScope.down.get() is None
     out = mlp_checkpoint._rounded_down(layer, gate, up, True)
     with torch.no_grad():
         up.add_(1)
@@ -202,6 +243,7 @@ def run(ctx):
             record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
             record_check(checks, "shared_dropout", partial(_shared_dropout, layer, x))
+            record_check(checks, "saved_layouts", partial(_saved_layouts, layer, x))
             with nn.modules.module.register_module_forward_hook(
                 lambda m, _, y: -y if m is layer.lora_B["default"] else None
             ):

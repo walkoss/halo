@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.layout import aligned_rows
+
 
 @triton.jit
 def _rotate_heads(X, Y, token, col, c0, c1, s0, s1, HEADS: tl.constexpr):
@@ -58,8 +60,4 @@ class Rotary(torch.autograd.Function):
         cos, sin = ctx.saved_tensors
         if dq is None or dk is None or torch.is_grad_enabled():
             return _transpose_rotation(dq, cos, sin), _transpose_rotation(dk, cos, sin), None, None
-        grads = (
-            g.clone(memory_format=torch.contiguous_format) if g.is_neg() or g.storage_offset() % 8 else g.contiguous()
-            for g in (dq, dk)
-        )
-        return *_launch(*grads, cos, sin, True), None, None
+        return *_launch(*(aligned_rows(t) for t in (dq, dk, cos, sin)), True), None, None
