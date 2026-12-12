@@ -79,6 +79,10 @@ def _require_saved(t, shape, device, dtype=torch.bfloat16):
         raise RuntimeError(
             f"LoRA saved tensor hooks must restore a strided {dtype} tensor of shape {shape} on {device}"
         )
+    if torch.is_grad_enabled() and t.requires_grad:
+        # Use the same autograd edge even if an unpack hook changed strides.
+        # A conditional clone can reorder bf16 additions in the second backward.
+        return t.clone(memory_format=torch.contiguous_format)
     return aligned_rows(t)
 
 

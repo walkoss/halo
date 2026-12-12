@@ -115,7 +115,9 @@ def _saved_layouts(layer, gate):
     for remat in (False, True):
         expected = evaluate(remat, lambda t: t)
         for unpack in (strided, offset, negative):
-            torch.testing.assert_close(evaluate(remat, unpack), expected, atol=0, rtol=0)
+            torch.testing.assert_close(
+                evaluate(remat, unpack), expected, atol=0, rtol=0, msg=lambda m: f"{remat=}, {unpack.__name__}: {m}"
+            )
 
 
 def _shared_dropout(layer, x):
