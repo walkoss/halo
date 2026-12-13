@@ -36,6 +36,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from halo.kernels import selected_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
+from halo.models.centered_rms_norm import fuses_residuals
 from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.lora_projection import CachedProjection, ProjectionScope, joined_input
@@ -643,6 +644,10 @@ def _plain_checkpoint(current):
     )
 
 
+def _has_custom_forwards(forwards):
+    return any(cls.forward is not forward and not fuses_residuals(cls.forward) for cls, forward in forwards)
+
+
 def _prepare_eager(model, args, kwargs):
     layers = []
     for layer in model.layers:
@@ -664,7 +669,7 @@ def _prepare_eager(model, args, kwargs):
     qwen = type(model) is Qwen3Model
     if qwen and ("forward" in vars(model) or model.config.model_type != "qwen3"):
         return
-    if any(cls.forward is not forward for cls, forward in (_QWEN_FORWARDS if qwen else _DECODER_FORWARDS)):
+    if _has_custom_forwards(_QWEN_FORWARDS if qwen else _DECODER_FORWARDS):
         return
     inputs = kwargs.get("inputs_embeds")
     if inputs is None:
@@ -792,7 +797,7 @@ def _warm_decoder_graph(model, trainer):
         or length % 64
         or length * cfg.intermediate_size % 512
         or cfg._attn_implementation != "flash_attention_4"
-        or any(cls.forward is not forward for cls, forward in _DECODER_FORWARDS)
+        or _has_custom_forwards(_DECODER_FORWARDS)
         or any(p.requires_grad and ".lora_" not in name for name, p in model.named_parameters())
     ):
         return

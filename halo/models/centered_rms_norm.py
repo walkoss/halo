@@ -1,19 +1,27 @@
-"""Fusion of Muse Glimmer's frozen text norms and split-half rotary embeddings."""
+"""Fusion of Muse Glimmer's frozen text norms, their residual sums and split-half rotary embeddings."""
 
+import inspect
 from types import MethodType
 
 import torch
 from torch import nn
+from torch.nn.modules import module as module_hooks
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
     MuseGlimmerTextCenteredRMSNorm,
+    MuseGlimmerTextDecoderLayer,
     apply_rotary_pos_emb,
 )
 
 from halo.kernels.centered_rms_norm import centered_rms_norm
 from halo.kernels.rotary import Rotary
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+_LAYER_FORWARD = MuseGlimmerTextDecoderLayer.forward
+_HOOKS = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
 
 _warmed_rotations = set()
 
@@ -72,9 +80,9 @@ def _patch_rotary(attention):
     modeling_muse_glimmer.apply_rotary_pos_emb = _rotary
 
 
-def _forward(self, x):
+def _supports_norm(self, x):
     weight = self.weight
-    if (
+    return (
         not weight.requires_grad
         and _supports_fusion(x)
         and _supports_fusion(weight)
@@ -83,9 +91,64 @@ def _forward(self, x):
         and x.shape[-1:] == weight.shape
         # Wider rows use more than 32 reduction lanes in ATen at small row counts.
         and (weight.numel() == 128 or x.numel() >= 16 * weight.numel())
-    ):
-        return centered_rms_norm(x, weight, self.eps)
+    )
+
+
+def _forward(self, x):
+    if _supports_norm(self, x):
+        return centered_rms_norm(x, self.weight, self.eps)
     return MuseGlimmerTextCenteredRMSNorm.forward(self, x)
+
+
+def _add_norm(residual, norm, x):
+    if (
+        getattr(vars(norm).get("forward"), "__func__", None) is _forward
+        and norm._compiled_call_impl is None
+        and not any(getattr(norm, key) or getattr(module_hooks, f"_global{key}") for key in _HOOKS)
+        and _supports_norm(norm, x)
+        and _supports_fusion(residual)
+        and residual.device == x.device
+        and residual.shape == x.shape
+    ):
+        return centered_rms_norm(x, norm.weight, norm.eps, residual)
+    return residual + norm(x)
+
+
+@takes_legacy_cache_names
+def _layer_forward(
+    self,
+    hidden_states,
+    position_embeddings=None,
+    attention_mask=None,
+    position_ids=None,
+    cache=None,
+    **kwargs,
+):
+    """``MuseGlimmerTextDecoderLayer.forward`` (transformers ~5.24) with each residual sum on its norm's kernel."""
+    block, _ = self.self_attn(
+        hidden_states=self.input_layernorm(hidden_states),
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = _add_norm(hidden_states, self.post_attention_layernorm, block)
+    block = self.mlp(self.pre_feedforward_layernorm(hidden_states))
+    return _add_norm(hidden_states, self.post_feedforward_layernorm, block)
+
+
+def fuses_residuals(forward) -> bool:
+    """Whether ``forward`` is the checkpoint wrapper around Halo's layer forward, with nothing wrapped over it."""
+    return getattr(forward, "__wrapped__", None) is _layer_forward
+
+
+def _patch_residuals():
+    """Idempotent. A layer forward replaced since import stays in place."""
+    if MuseGlimmerTextDecoderLayer.forward is _LAYER_FORWARD:
+        names = tuple(inspect.signature(_layer_forward).parameters)
+        verify_upstream_parameters(_LAYER_FORWARD, names, "apply_centered_rms_norm")
+        patch_layer_forward(MuseGlimmerTextDecoderLayer, _layer_forward)
 
 
 def _qk_forward(self, hidden_states):
@@ -121,6 +184,11 @@ def apply_centered_rms_norm(model: nn.Module) -> None:
             with torch.inference_mode(False), torch.enable_grad():
                 x = weight.new_zeros((width,), requires_grad=True)
                 scale = None if forward is _qk_forward else torch.zeros_like(x)
-                centered_rms_norm(x, scale, module.eps).backward(x.detach())
+                out = centered_rms_norm(x, scale, module.eps)
+                if scale is not None:
+                    out = centered_rms_norm(out, scale, module.eps, x)
+                out.backward(x.detach())
             warmed.add(key)
         module.forward = MethodType(forward, module)
+        if forward is _forward:
+            _patch_residuals()

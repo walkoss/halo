@@ -23,11 +23,12 @@ def _row_sum(v, BLOCK: tl.constexpr, ROWS: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _norm(X, W, DY, Out, Moment, eps, n_rows, N: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+def _norm(X, W, DY, Residual, Out, Moment, eps, n_rows, N: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
     col = tl.arange(0, BLOCK)
     if ROWS == 1:
-        # Keep wide rows 1D with one accumulator per thread for local, sequential strip sums.
-        col = tl.max_contiguous(col, 1)
+        # 128 accumulators either way, so strip sums stay local and sequential. Two lanes per thread
+        # on two warps pair the loads of wide rows and fit more rows per SM.
+        col = tl.max_contiguous(col, 2 if BLOCK > 4096 else 1)
         row = tl.program_id(0)
         idx = row.to(tl.int64) * N + col
         mask = col < N
@@ -38,14 +39,17 @@ def _norm(X, W, DY, Out, Moment, eps, n_rows, N: tl.constexpr, BLOCK: tl.constex
         valid = row < n_rows
         mask = valid[:, None]
     x = tl.load(X + idx, mask, other=0).to(tl.float32)
-    scale = 1.0 if W is None else 1.0 + tl.load(W + col, col < N, other=0).to(tl.float32)
     mean = _row_sum(x * x, BLOCK, ROWS) * (1.0 / N) + eps
     inv = tl.rsqrt(mean)
     factor = inv if ROWS == 1 else inv[:, None]
+    scale = 1.0 if W is None else 1.0 + tl.load(W + col, col < N, other=0).to(tl.float32)
     if DY is None:
         if W is None:
             tl.store(Moment + row, mean, valid)
         out = (x * factor) * scale
+        if Residual is not None:
+            # The eager sum reads the norm's bf16 output.
+            out = out.to(tl.bfloat16) + tl.load(Residual + idx, mask, other=0)
     else:
         grad = tl.load(DY + idx, mask, other=0).to(tl.float32) * scale
         dot = _row_sum(grad * x, BLOCK, ROWS)
@@ -60,7 +64,7 @@ def _norm(X, W, DY, Out, Moment, eps, n_rows, N: tl.constexpr, BLOCK: tl.constex
     tl.store(Out + idx, out, mask)
 
 
-def _launch(x, weight, eps, moment, dy=None):
+def _launch(x, weight, eps, moment, dy=None, residual=None):
     n = x.shape[-1]
     n_rows = x.numel() // n
     rows = 4 if n == 128 else 1  # One warp per head, four contiguous values per lane.
@@ -70,6 +74,7 @@ def _launch(x, weight, eps, moment, dy=None):
             x,
             weight,
             dy,
+            residual,
             out,
             moment,
             eps,
@@ -77,7 +82,7 @@ def _launch(x, weight, eps, moment, dy=None):
             n,
             triton.next_power_of_2(n),
             rows,
-            num_warps=4,
+            num_warps=2 if n > 4096 else 4,
             enable_fp_fusion=False,
         )
     return out
@@ -107,8 +112,33 @@ class _CenteredRMSNorm(torch.autograd.Function):
         return _launch(aligned_rows(x), scale, ctx.eps, power, aligned_rows(dy)), None, None
 
 
-def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
-    """Normalize aligned, contiguous bf16 CUDA rows; only the input receives a gradient."""
+class _DeferredNorm(_CenteredRMSNorm):
+    """Own the norm's gradient and leave its value to the sum. Checkpoint replay can stop at this save, before a launch."""
+
+    @staticmethod
+    def forward(ctx, x, weight, eps):
+        ctx.save_for_backward(x, weight, None)
+        ctx.eps = eps
+        return x.detach()
+
+
+class _ResidualSum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, residual, x, weight, eps):
+        return _launch(x, weight, eps, None, residual=residual)
+
+    @staticmethod
+    def backward(ctx, dy):
+        return dy, dy, None, None
+
+
+def centered_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor | None, eps: float, residual: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Normalize aligned, contiguous bf16 CUDA rows and add an optional residual of the same layout to the rounded
+    result. The weight receives no gradient."""
     if weight is not None and weight.requires_grad:
         raise ValueError("centered_rms_norm requires a frozen weight; use the stock norm for trainable weights.")
-    return _CenteredRMSNorm.apply(x, weight, eps)
+    if residual is None:
+        return _CenteredRMSNorm.apply(x, weight, eps)
+    return _ResidualSum.apply(residual, _DeferredNorm.apply(x, weight, eps), weight, eps)

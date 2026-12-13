@@ -9,6 +9,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 
 from halo.models import mlp_checkpoint
+from halo.models.centered_rms_norm import apply_centered_rms_norm, fuses_residuals
 from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main
@@ -29,6 +30,8 @@ def _check(ctx):
     cfg.head_dim = 128
     cfg.sliding_window = 128
     base = type(tiny)(tiny.config).to(ctx.device, torch.bfloat16)
+    apply_centered_rms_norm(base)
+    assert fuses_residuals(type(base.model.language_model.layers[0]).forward)
     targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
     model = get_peft_model(
         base,

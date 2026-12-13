@@ -1,18 +1,21 @@
-"""Muse Glimmer's frozen text norms and rotary embeddings against Transformers autograd."""
+"""Muse Glimmer's frozen text norms, residual sums and rotary embeddings against Transformers autograd."""
 
 from functools import partial
 from unittest.mock import patch
 
 import torch
+from torch.utils.checkpoint import checkpoint
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextAttention,
     MuseGlimmerTextCenteredRMSNorm,
+    MuseGlimmerTextDecoderLayer,
 )
 
+from halo.kernels import centered_rms_norm
 from halo.kernels.rotary import Rotary
-from halo.models.centered_rms_norm import apply_centered_rms_norm
+from halo.models.centered_rms_norm import _add_norm, apply_centered_rms_norm, fuses_residuals
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -93,10 +96,101 @@ def _compare_rotary(device, stock, batches, trainable):
     torch.testing.assert_close(torch.autograd.grad(actual, inputs, dy), reference, rtol=0, atol=0)
 
 
+def _assert_bits(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+def _residual(norm, stock, rows):
+    width = norm.weight.numel()
+    residual, x = torch.randn(2, 1, rows, width, device=norm.weight.device, dtype=torch.bfloat16).unbind()
+    dy = torch.randn_like(x)
+    # Large strips that cancel, and a gradient parallel to its row, expose a changed reduction order.
+    x[:, ::4, ::3] *= 256
+    dy[:, ::4] = x[:, ::4]
+    dy[:, ::4, 1::2].neg_()
+    residual[:, 1::4] *= 2**-9
+    inputs = residual.requires_grad_(), x.requires_grad_()
+
+    def fused():
+        return _add_norm(residual, norm, x)
+
+    def native():
+        return residual + stock(x)
+
+    expected = native()
+    grads = torch.autograd.grad(expected, inputs, dy)
+    with patch.object(centered_rms_norm._norm, "run", wraps=centered_rms_norm._norm.run) as launch:
+        actual = fused()
+        assert launch.call_count == 1
+        first = torch.autograd.grad(actual, inputs, dy, retain_graph=True)
+        assert launch.call_count == 2
+    _assert_bits((actual, *first, *torch.autograd.grad(actual, inputs, dy)), (expected, *grads, *grads))
+    for i, t in enumerate(inputs):
+        _assert_bits(torch.autograd.grad(fused(), t, dy), grads[i : i + 1])
+    with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, _strided):
+        restored = fused()
+    _assert_bits(torch.autograd.grad(restored, inputs, dy), grads)
+
+    def curvature(fn):
+        first = torch.autograd.grad(fn(), inputs, dy, create_graph=True)
+        return torch.autograd.grad(first[1], x, dy)
+
+    with torch.autograd.set_multithreading_enabled(False):
+        torch.testing.assert_close(curvature(fused), curvature(native), rtol=0, atol=0)
+    # A residual the kernel cannot read keeps the eager sum.
+    strided = _strided(residual.detach())
+    _assert_bits((_add_norm(strided, norm, x),), (strided + stock(x),))
+
+
+def _layer(device, stock):
+    config = MuseGlimmerTextConfig(
+        hidden_size=384, intermediate_size=512, head_dim=64, num_attention_heads=2, num_key_value_heads=1
+    )
+    config._attn_implementation = "eager"
+    layer = MuseGlimmerTextDecoderLayer(config, layer_idx=0).to(device, torch.bfloat16).train()
+    apply_centered_rms_norm(layer)
+    assert fuses_residuals(MuseGlimmerTextDecoderLayer.forward)
+    norms = [m for m in layer.modules() if type(m) is MuseGlimmerTextCenteredRMSNorm]
+    for norm in norms:
+        norm.weight.requires_grad_(False).uniform_(-0.5, 0.5)
+    layer.gradient_checkpointing = True
+    layer._gradient_checkpointing_func = partial(checkpoint, use_reentrant=False)
+    x = torch.randn(2, 17, 384, device=device, dtype=torch.bfloat16, requires_grad=True)
+    table = torch.randn(1, 17, 64, device=device, dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    params = (x, *(p for p in layer.parameters() if p.requires_grad))
+
+    def evaluate(launches):
+        with patch.object(centered_rms_norm._norm, "run", wraps=centered_rms_norm._norm.run) as launch:
+            out = layer(x, position_embeddings=(table.cos(), table.sin()))
+            grads = torch.autograd.grad(out, params, dy)
+        forwards = sum(call.args[2] is None for call in launch.call_args_list)
+        assert (forwards, launch.call_count - forwards) == (launches, 4)
+        return out, *grads
+
+    with patch.object(MuseGlimmerTextDecoderLayer, "forward", stock):
+        expected = evaluate(8)
+    # Replay stops at the last norm's save, so its kernel runs once.
+    _assert_bits(evaluate(7), expected)
+    # Hooks and custom forwards still see the norm's own output. A hook also sees it on replay.
+    for norm in (layer.post_attention_layernorm, layer.post_feedforward_layernorm):
+        with norm.register_forward_hook(lambda _, args, out: out * 2):
+            actual = evaluate(8 if norm is norms[-1] else 7)
+            with patch.object(MuseGlimmerTextDecoderLayer, "forward", stock):
+                _assert_bits(actual, evaluate(8))
+        forward = norm.forward
+        with patch.object(norm, "forward", lambda y, forward=forward: forward(y) * 2):
+            actual = evaluate(8 if norm is norms[-1] else 7)
+            with patch.object(MuseGlimmerTextDecoderLayer, "forward", stock):
+                _assert_bits(actual, evaluate(8))
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_centered_rms_norm")
 def run(ctx):
     torch.manual_seed(42)
     checks = {}
+    stock_layer = MuseGlimmerTextDecoderLayer.forward
     for width in (128, 384, 6656):
         norm = MuseGlimmerTextCenteredRMSNorm(width, eps=1e-4).to(ctx.device, torch.bfloat16)
         with torch.no_grad():
@@ -145,6 +239,15 @@ def run(ctx):
     dy = torch.randn_like(x)
     dy[:, ::2] = x[:, ::2]
     record_check(checks, "odd_heads", partial(compare, x, fused=True, dy=dy))
+    # 4096 and 4224 sit on both sides of the two-warp layout.
+    for width in (128, 384, 4096, 4224, 6656):
+        norm = MuseGlimmerTextCenteredRMSNorm(width, eps=1e-4).to(ctx.device, torch.bfloat16).requires_grad_(False)
+        norm.weight.uniform_(-1.5, 1.5)
+        stock = norm.forward
+        apply_centered_rms_norm(norm)
+        for rows in (17, 1025):
+            record_check(checks, f"{width}_residual_{rows}", partial(_residual, norm, stock, rows))
+    record_check(checks, "decoder_layer", partial(_layer, ctx.device, stock_layer))
     return {"checks": checks}
 
 
