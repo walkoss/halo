@@ -576,17 +576,20 @@ def _checkpoint_plan(config, layers, tokens, budget, device, live=None):
     return activations, selected
 
 
-def _has_replay_hooks(model):
+def _has_decoder_hooks(model):
     return bool(
         _has_global_hooks()
         or model._forward_hooks
         or model._backward_hooks
         or model._backward_pre_hooks
         or any(hook is not _prepare for hook in model._forward_pre_hooks.values())
-        or any(
-            m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
-            for m in model.layers.modules()
-        )
+    )
+
+
+def _has_replay_hooks(model):
+    return _has_decoder_hooks(model) or any(
+        m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+        for m in model.layers.modules()
     )
 
 
@@ -714,7 +717,7 @@ def _warm_decoder_graph(model, trainer):
         return
     adapters = sum(p.numel() for p in weights)
     if 2 * (retained + sum(costs.values())) + 16 * adapters <= _budget(cfg, length, model.device):
-        capture_decoder(model, length, _activation_checkpoint, _has_replay_hooks)
+        capture_decoder(model, length, _activation_checkpoint, _has_decoder_hooks)
 
 
 def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:

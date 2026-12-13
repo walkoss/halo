@@ -15,9 +15,47 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
 from halo.kernels import logprobs
-from halo.models import mlp_checkpoint
+from halo.models import decoder_graph, mlp_checkpoint
 from scripts.training import sft
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+
+
+def test_graph_surface_checks_aliases_and_named_tensor_slots(monkeypatch):
+    model = nn.Module()
+    model.config = SimpleNamespace(
+        _attn_implementation="flash_attention_4", layer_types=[], layer_rope_theta=[], num_hidden_layers=3
+    )
+    a, b = nn.Linear(4, 4), nn.Linear(4, 4)
+    model.layers = nn.ModuleList([a, b, a])
+    model.norm = nn.LayerNorm(4)
+    model.rotary_emb = nn.Module()
+    model.rotary_emb.rope_type = "default"
+    model.rotary_emb.register_buffer("freq", torch.ones(4))
+    a.mlp = nn.Linear(4, 4)
+    original = partial(checkpoint, use_reentrant=False)
+    a._gradient_checkpointing_func = mlp_checkpoint._activation_checkpoint(a, original)
+    surface = decoder_graph._Surface(model)
+    a._gradient_checkpointing_func = mlp_checkpoint._activation_checkpoint(a, original)
+    assert surface.unchanged(model)
+    with monkeypatch.context() as patch:
+        patch.setattr(a.mlp, "forward", MethodType(nn.Linear.forward, a.mlp))
+        assert not surface.unchanged(model)
+    model.layers[2] = b  # Same deduplicated traversal, different alias.
+    assert not surface.unchanged(model)
+    model.layers[2] = a
+    for slots in (a._parameters, model.rotary_emb._buffers):
+        name = next(reversed(slots))
+        slots["other"] = slots.pop(name)
+        assert not surface.unchanged(model)
+        slots[name] = slots.pop("other")
+    with monkeypatch.context() as patch:
+        patch.setattr(a, "weight", nn.Parameter(a.weight.detach()))
+        assert not surface.unchanged(model)
+    with b.register_full_backward_pre_hook(lambda *_: None):
+        assert not surface.unchanged(model)
+    assert surface.unchanged(model)
+    model.norm.eps *= 2
+    assert not surface.unchanged(model)
 
 
 class CustomLinear(nn.Linear):

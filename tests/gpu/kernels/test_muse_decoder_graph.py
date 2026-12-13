@@ -45,7 +45,7 @@ def run(ctx):
         mlp_checkpoint._warm_decoder_graph(decoder, trainer)
     else:
         cfg._attn_implementation = "flash_attention_2"
-        capture_decoder(decoder, 64, mlp_checkpoint._activation_checkpoint, mlp_checkpoint._has_replay_hooks)
+        capture_decoder(decoder, 64, mlp_checkpoint._activation_checkpoint, mlp_checkpoint._has_decoder_hooks)
     assert torch.equal(rng, torch.cuda.get_rng_state())
     graph = decoder.forward.__self__
     assert isinstance(graph, DecoderGraph)

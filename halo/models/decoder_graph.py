@@ -11,6 +11,17 @@ from torch.utils.checkpoint import checkpoint
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextModel
 
+_ABSENT = object()
+_SETTINGS = (
+    "eps",
+    "variance_epsilon",
+    "sliding_window",
+    "scaling",
+    "attention_dropout",
+    "qk_scale_factor",
+    "attention_scaling",
+)
+
 
 class _Replay(torch.autograd.Function):
     @staticmethod
@@ -42,69 +53,119 @@ class _Replay(torch.autograd.Function):
         return (None, *owned)
 
 
-def _surface(model, hooks):
-    if hooks(model):
+def _same_entries(current, expected):
+    if len(current) != len(expected):
+        return False
+    if expected:
+        for (key, obj), (name, original) in zip(current.items(), expected, strict=True):
+            if key != name or obj is not original:
+                return False
+    return True
+
+
+def _settings(m):
+    attrs = vars(m)
+    if attrs.keys().isdisjoint(_SETTINGS):
+        return ()
+    return tuple((key, v) for key in _SETTINGS if isinstance(v := attrs.get(key), (int, float)))
+
+
+def _layout(t):
+    if (
+        type(t) not in (torch.Tensor, nn.Parameter)
+        or t._backward_hooks
+        or t._post_accumulate_grad_hooks
+        or t.is_neg()
+        or t.is_inference()
+    ):
         return None
-    modules, tensors = [], []
-    # Embeddings are called eagerly by the composite, including PEFT's input-gradient hook.
-    for root in (model.layers, model.rotary_emb, model.norm):
-        for m in root.modules():
+    return t.data_ptr(), t.dtype, t.device, t.shape, t.stride(), t.requires_grad
+
+
+def _config(model):
+    cfg = model.config
+    return cfg._attn_implementation, tuple(cfg.layer_types), tuple(cfg.layer_rope_theta), cfg.num_hidden_layers
+
+
+class _Surface:
+    """Pin every named edge, including aliases, so live checks need no recursive traversal."""
+
+    def __init__(self, model):
+        # The composite calls embeddings eagerly, including PEFT's input-gradient hook.
+        self.roots = model.layers, model.rotary_emb, model.norm
+        self.forward = type(model).forward
+        self.config = _config(model)
+        self.pre_hooks = tuple(model._forward_pre_hooks.items())
+        modules = tuple(m for root in self.roots for m in root.modules())
+        self.modules = tuple(
+            (
+                m,
+                type(m),
+                type(m).forward,
+                vars(m).get("forward", _ABSENT),
+                vars(m).get("_checkpoint_mlp_forward", _ABSENT),
+                tuple(m._modules.items()),
+                tuple(m._parameters.items()),
+                tuple(m._buffers.items()),
+                _settings(m),
+            )
+            for m in modules
+        )
+        self.adapters = tuple((m, m.scaling.get("default")) for m in modules if isinstance(m, Linear))
+        self.dropouts = tuple((m, m.p, m.inplace) for m in modules if isinstance(m, nn.Dropout))
+        self.tensors = tuple(
+            t for m in modules for t in (*m._parameters.values(), *m._buffers.values()) if t is not None
+        )
+        self.layouts = tuple(map(_layout, self.tensors))
+
+    def unchanged(self, model):
+        layers, rotary, norm = self.roots
+        if (
+            model.layers is not layers
+            or model.rotary_emb is not rotary
+            or model.norm is not norm
+            or type(model).forward is not self.forward
+            or not _same_entries(model._forward_pre_hooks, self.pre_hooks)
+            or model._compiled_call_impl
+            or hasattr(model, "_hf_hook")
+            or _config(model) != self.config
+            or rotary.rope_type != "default"
+        ):
+            return False
+        for m, cls, native, forward, mlp, children, params, buffers, settings in self.modules:
             if (
-                not m.training
+                type(m) is not cls
+                or cls.forward is not native
+                or vars(m).get("forward", _ABSENT) is not forward
+                or vars(m).get("_checkpoint_mlp_forward", _ABSENT) is not mlp
+                or not m.training
                 or m._forward_hooks
                 or m._forward_pre_hooks
                 or m._backward_hooks
                 or m._backward_pre_hooks
                 or m._compiled_call_impl
                 or hasattr(m, "_hf_hook")
+                or not _same_entries(m._modules, children)
+                or not _same_entries(m._parameters, params)
+                or not _same_entries(m._buffers, buffers)
+                or _settings(m) != settings
             ):
-                return None
-            modules.append((id(m), type(m).forward, vars(m).get("forward"), tuple(m._modules)))
-            tensors.extend(t for t in (*m._parameters.values(), *m._buffers.values()) if t is not None)
-            if isinstance(m, Linear):
-                if (
-                    m.active_adapters != ["default"]
-                    or m.disable_adapters
-                    or m.merged
-                    or m.lora_variant
-                    or type(m.scaling.get("default")) is not float
-                ):
-                    return None
-                modules.append((m.scaling["default"],))
-            if isinstance(m, nn.Dropout):
-                modules.append((m.p, m.inplace))
-            for key in (
-                "eps",
-                "variance_epsilon",
-                "sliding_window",
-                "scaling",
-                "attention_dropout",
-                "qk_scale_factor",
-                "attention_scaling",
+                return False
+        for m, scale in self.adapters:
+            if (
+                m.active_adapters != ["default"]
+                or m.disable_adapters
+                or m.merged
+                or m.lora_variant
+                or type(m.scaling.get("default")) is not float
+                or m.scaling["default"] != scale
             ):
-                value = vars(m).get(key)
-                if isinstance(value, (int, float)):
-                    modules.append((key, value))
-    if any(
-        type(t) not in (torch.Tensor, nn.Parameter)
-        or t._backward_hooks
-        or t._post_accumulate_grad_hooks
-        or t.is_neg()
-        or t.is_inference()
-        for t in tensors
-    ):
-        return None
-    cfg = model.config
-    stamp = (
-        type(model).forward,
-        cfg._attn_implementation,
-        tuple(cfg.layer_types),
-        tuple(cfg.layer_rope_theta),
-        cfg.num_hidden_layers,
-        modules,
-        [(id(t), t.data_ptr(), t.dtype, t.device, t.shape, t.stride(), t.requires_grad) for t in tensors],
-    )
-    return stamp, tensors
+                return False
+        if any(m.p != p or m.inplace != inplace for m, p, inplace in self.dropouts):
+            return False
+        return all(
+            layout is not None and _layout(t) == layout for t, layout in zip(self.tensors, self.layouts, strict=True)
+        )
 
 
 class DecoderGraph:
@@ -113,7 +174,8 @@ class DecoderGraph:
     def __init__(self, model, length, hooks, surface):
         self.model = ref(model)
         self.hooks = hooks
-        self.stamp, self.tensors = surface
+        self.surface = surface
+        self.tensors = surface.tensors
         self.weights = tuple(p for p in model.layers.parameters() if p.requires_grad)
         self.pending = None
         self.replays = 0
@@ -147,8 +209,12 @@ class DecoderGraph:
         model = self.model()
         if model is None or not model.training or torch.cuda.current_stream(self.positions.device) != self.stream:
             return False
-        surface = _surface(model, self.hooks)
-        return surface is not None and surface[0] == self.stamp
+        return (
+            getattr(model.forward, "__self__", None) is self
+            and not self.hooks(model)
+            and self.surface.unchanged(model)
+            and all(layer.gradient_checkpointing for layer in model.layers)
+        )
 
     @wraps(MuseGlimmerTextModel.forward)
     def forward(self, *args, **kwargs):
@@ -237,7 +303,7 @@ def capture_decoder(model, length, activate, hooks):
             if not m.training:
                 restore.callback(setattr, m, "training", False)
                 m.training = True
-        if _surface(model, hooks) is None:
+        if hooks(model) or not _Surface(model).unchanged(model):
             return
         for layer in model.layers:
             for key in ("gradient_checkpointing", "_gradient_checkpointing_func"):
@@ -247,5 +313,7 @@ def capture_decoder(model, length, activate, hooks):
                     restore.callback(vars(layer).pop, key, None)
             layer.gradient_checkpointing = True
             layer._gradient_checkpointing_func = activate(layer, partial(checkpoint, use_reentrant=False))
-        graph = DecoderGraph(model, length, hooks, _surface(model, hooks))
+        # Activation installs a persistent MLP forward but renews the checkpoint wrapper
+        # each microbatch. Pin the former here and check the latter by policy in _matches.
+        graph = DecoderGraph(model, length, hooks, _Surface(model))
     model.forward = graph.forward
