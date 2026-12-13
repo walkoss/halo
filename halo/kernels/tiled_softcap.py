@@ -9,7 +9,7 @@ from halo.kernels import selected_logprobs
 from halo.kernels.layout import aligned_rows
 
 _ROWS = 2048
-_BLOCK = 1024
+_BLOCK = 512
 _warmed = set()
 
 
