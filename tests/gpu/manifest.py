@@ -503,6 +503,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fa4_trainable_sink_rescale.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lora_projection.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=600),
     "kernels/test_muse_centered_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=600),
+    "kernels/test_muse_decoder_graph.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=600),
     "kernels/test_muse_mlp_checkpoint.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=600),
     "kernels/test_nemotron_mamba_mixer.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900

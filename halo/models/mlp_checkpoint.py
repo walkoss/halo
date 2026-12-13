@@ -36,6 +36,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from halo.kernels import selected_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
+from halo.models.decoder_graph import capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.lora_projection import CachedProjection, ProjectionScope
 
@@ -589,6 +590,16 @@ def _has_replay_hooks(model):
     )
 
 
+def _activation_checkpoint(layer, original):
+    """Bind the all-activation path for both eager planning and pre-training capture."""
+    module = layer.mlp
+    if module.forward.__func__ is not _mlp_forward:
+        if "forward" in vars(module):
+            module._checkpoint_mlp_forward = module.forward.__func__
+        module.forward = MethodType(_mlp_forward, module)
+    return _selective_checkpoint(original, [], activation=module)
+
+
 def _prepare(model, args, kwargs):
     layers = []
     for layer in model.layers:
@@ -647,14 +658,7 @@ def _prepare(model, args, kwargs):
     else:
         activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device, live)
         for layer in activations:
-            module = layer.mlp
-            if module.forward.__func__ is not _mlp_forward:
-                if "forward" in vars(module):
-                    module._checkpoint_mlp_forward = module.forward.__func__
-                module.forward = MethodType(_mlp_forward, module)
-            layer._gradient_checkpointing_func = _selective_checkpoint(
-                layer._gradient_checkpointing_func, [], activation=module
-            )
+            layer._gradient_checkpointing_func = _activation_checkpoint(layer, layer._gradient_checkpointing_func)
     for layer, projections in selected.items():
         for linear in projections:
             if "forward" not in vars(linear):
@@ -678,6 +682,39 @@ def _prepare(model, args, kwargs):
         layer._gradient_checkpointing_func = _selective_checkpoint(
             layer._gradient_checkpointing_func, projections, replay_mlp=mlp, admit=live.get(layer), shared=shared
         )
+
+
+def _warm_decoder_graph(model, trainer):
+    cfg = model.config
+    length = trainer.args.max_length
+    if (
+        trainer.args.per_device_train_batch_size != 1
+        or trainer.args.gradient_accumulation_steps != 1
+        or trainer.accelerator.native_amp
+        or trainer.args.fp16
+        or torch.is_autocast_enabled()
+        or torch.is_inference_mode_enabled()
+        or not cfg.return_dict
+        or cfg.output_attentions
+        or cfg.output_hidden_states
+        or type(length) is not int
+        or not 0 < length <= (cfg.sliding_window or 0)
+        or length % 64
+        or length * cfg.intermediate_size % 512
+        or cfg._attn_implementation != "flash_attention_4"
+        or any(cls.forward is not forward for cls, forward in _DECODER_FORWARDS)
+        or any(p.requires_grad and ".lora_" not in name for name, p in model.named_parameters())
+    ):
+        return
+    retained = _activation_bytes(cfg, length)
+    costs = _activation_costs(cfg, model.layers, length, retained)
+    # Leave room for an eager forward beside the graph pool, gradients and optimizer state.
+    weights = [p for p in model.parameters() if p.requires_grad]
+    if not costs or len(weights) != 2 * 7 * len(model.layers):
+        return
+    adapters = sum(p.numel() for p in weights)
+    if 2 * (retained + sum(costs.values())) + 16 * adapters <= _budget(cfg, length, model.device):
+        capture_decoder(model, length, _activation_checkpoint, _has_replay_hooks)
 
 
 def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
@@ -706,3 +743,5 @@ def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
             warm_rounded_swiglu(device)
             module.register_forward_pre_hook(_prepare, with_kwargs=True)
+            if trainer is not None:
+                _warm_decoder_graph(module, trainer)

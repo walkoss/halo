@@ -1,0 +1,121 @@
+"""Whole-decoder replay, native dropout and gradient ownership across consecutive updates."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from peft import LoraConfig, get_peft_model
+
+from halo.models import mlp_checkpoint
+from halo.models.decoder_graph import DecoderGraph, capture_decoder
+from halo.models.lora_projection import install_lora_projection
+from tests.common.harness import gpu_test_main
+from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
+
+
+@gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_decoder_graph")
+def run(ctx):
+    torch.manual_seed(71)
+    tiny = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY)
+    cfg = tiny.config.text_config
+    cfg.head_dim = 128
+    cfg.sliding_window = 128
+    base = type(tiny)(tiny.config).to(ctx.device, torch.bfloat16)
+    targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
+    model = get_peft_model(
+        base,
+        LoraConfig(r=64, lora_dropout=0.05, target_modules=targets, init_lora_weights=False),
+        autocast_adapter_dtype=False,
+    ).train()
+    decoder = base.model.language_model
+    cfg = decoder.config
+    native = decoder.forward
+    install_lora_projection(model)
+    mlp_checkpoint.install_mlp_checkpoint(model)
+    rng = torch.cuda.get_rng_state()
+    if torch.cuda.get_device_capability()[0] >= 10:
+        cfg._attn_implementation = "flash_attention_4"
+        trainer = SimpleNamespace(
+            args=SimpleNamespace(
+                max_length=64, per_device_train_batch_size=1, gradient_accumulation_steps=1, fp16=False
+            ),
+            accelerator=SimpleNamespace(native_amp=False),
+        )
+        mlp_checkpoint._warm_decoder_graph(decoder, trainer)
+    else:
+        cfg._attn_implementation = "flash_attention_2"
+        capture_decoder(decoder, 64, mlp_checkpoint._activation_checkpoint, mlp_checkpoint._has_replay_hooks)
+    assert torch.equal(rng, torch.cuda.get_rng_state())
+    graph = decoder.forward.__self__
+    assert isinstance(graph, DecoderGraph)
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    bounds = torch.tensor([0, 64], device=ctx.device, dtype=torch.int32)
+    opts = {
+        "cu_seq_lens_q": bounds,
+        "cu_seq_lens_k": bounds,
+        "max_length_q": 64,
+        "max_length_k": 64,
+        "use_cache": False,
+    }
+    labels = torch.randint(cfg.vocab_size, (1, 64), device=ctx.device)
+    x = torch.randn((1, 64, cfg.hidden_size), device=ctx.device, dtype=torch.bfloat16, requires_grad=True)
+
+    def forward():
+        return model(inputs_embeds=x, labels=labels, **opts)
+
+    params = (x, *graph.weights)
+    saved = []
+    for i in range(2):
+        rng = torch.cuda.get_rng_state()
+        with patch.object(decoder, "forward", native):
+            reference = forward()
+            expected = torch.autograd.grad(reference.loss, params)
+        after = torch.cuda.get_rng_state()
+        torch.cuda.set_rng_state(rng)
+        actual = forward()
+        grads = torch.autograd.grad(actual.loss, params)
+        assert graph.replays == i + 1 and torch.equal(after, torch.cuda.get_rng_state())
+        torch.testing.assert_close((actual.logits, grads), (reference.logits, expected), rtol=0, atol=0)
+        saved.extend((g, g.clone()) for g in grads)
+        with torch.no_grad():
+            for param, grad in zip(params, grads, strict=True):
+                param.add_(grad, alpha=-0.1)
+    assert all(torch.equal(g, copy) for g, copy in saved)
+    first = forward()
+    second = forward()
+    assert graph.replays == 3
+    torch.autograd.grad(second.loss, params)
+    torch.autograd.grad(first.loss, params, retain_graph=True)
+    with pytest.raises(RuntimeError, match="one first-order backward"):
+        torch.autograd.grad(first.loss, params)
+    adapter = decoder.layers[0].mlp.down_proj
+    with adapter.register_forward_hook(lambda *_: None):
+        forward()
+    with patch.dict(adapter.scaling, default=adapter.scaling["default"] * 2):
+        forward()
+    a = adapter.lora_A["default"]
+    with patch.object(a, "weight", torch.nn.Parameter(a.weight.detach().clone())):
+        forward()
+    packed = torch.tensor([0, 32, 64], device=ctx.device, dtype=torch.int32)
+    with patch.dict(
+        opts,
+        cu_seq_lens_q=packed,
+        cu_seq_lens_k=packed,
+        max_length_q=32,
+        max_length_k=32,
+        position_ids=torch.arange(32, device=ctx.device).repeat(2)[None],
+    ):
+        forward()
+    assert graph.replays == 3
+    bad = forward()
+    assert graph.replays == 4
+    with torch.no_grad():
+        graph.weights[0].add_(1)
+    with pytest.raises(RuntimeError, match="changed before graph backward"):
+        torch.autograd.grad(bad.loss, params)
+    return {"checks": {"dropout_parity": True, "gradient_ownership": True, "lifetime": True, "adapter_guards": True}}
+
+
+if __name__ == "__main__":
+    run()
