@@ -299,7 +299,10 @@ def run(ctx):
         if width == 256:
             record_check(checks, "shared_dropout", partial(_shared_dropout, layer, x))
             record_check(checks, "fused_dropout", partial(_fused_dropout, layer, stock, x))
-            record_check(checks, "saved_layouts", partial(_saved_layouts, layer, x))
+            # Nodes created in backward carry the engine thread's sequence numbers. With two threads, the order of
+            # second-derivative sums depends on how many nodes earlier checks created.
+            with torch.autograd.set_multithreading_enabled(False):
+                record_check(checks, "saved_layouts", partial(_saved_layouts, layer, x))
             with nn.modules.module.register_module_forward_hook(
                 lambda m, _, y: -y if m is layer.lora_B["default"] else None
             ):
