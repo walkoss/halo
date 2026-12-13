@@ -10,7 +10,7 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 1024
+_BLOCK = 2048
 # ATen launches 256 threads per block and fills each SM's 2,048 thread slots before it wraps.
 _ATEN_BLOCK, _ATEN_BLOCKS_PER_SM = 256, 8
 # Devices whose kernel reproduced native_dropout bit for bit at load.

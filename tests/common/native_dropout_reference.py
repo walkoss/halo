@@ -12,10 +12,10 @@ from halo.kernels import native_dropout
 
 # (SMs, elements, p, seed, generator offset): partial and repeated grids, a wide seed, a counter carry, a rounding p.
 CASES = (
-    (148, 9 * 1024, 0.91, 0, 8),
-    (1, 5 * 1024, 0.37, 2**63 + 5, 4),
-    (2, 65 * 1024, 0.05, 2**40 + 7, 4 * (2**32 - 3)),
-    (3, 50 * 1024, 0.011582952964919402, 42, 4096),
+    (148, 9 * 2048, 0.91, 0, 8),
+    (1, 5 * 2048, 0.37, 2**63 + 5, 4),
+    (2, 65 * 2048, 0.05, 2**40 + 7, 4 * (2**32 - 3)),
+    (3, 50 * 2048, 0.011582952964919402, 42, 4096),
 )
 _LOW = np.uint64(0xFFFFFFFF)
 

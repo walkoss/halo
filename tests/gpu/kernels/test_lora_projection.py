@@ -234,7 +234,7 @@ def _fused_dropout(layer, stock, x):
     generator = torch.cuda.default_generators[index]
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     grid = sms * 8 * 256 * 8
-    for numel in (1024, 37 * 1024, grid, grid + 1024, 5 * grid - 1024, 2048 * 6656):
+    for numel in (2048, 37 * 2048, grid, grid + 2048, 5 * grid - 2048, 2048 * 6656):
         bits = torch.arange(numel, device=device).short().view(torch.bfloat16)
         bits = torch.where(bits.isfinite(), bits, 0.0)
         for p, seed, offset in ((0.05, 42, 0), (0.011582952964919402, 2**64 - 1, 400), (0.91, 7, 4 * (2**32 - 2))):
@@ -243,7 +243,7 @@ def _fused_dropout(layer, stock, x):
     # Unsupported layouts, sizes and captured streams keep ATen's kernel.
     supports = native_dropout.supports_fused_dropout
     flat = x.detach().flatten()
-    assert supports(flat, 0.05) and not supports(flat[8:], 0.05) and not supports(flat[1:1025], 0.05)
+    assert supports(flat, 0.05) and not supports(flat[8:], 0.05) and not supports(flat[1:2049], 0.05)
     assert not supports(flat.float(), 0.05) and not supports(flat, 1.0) and not supports(flat, 0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
