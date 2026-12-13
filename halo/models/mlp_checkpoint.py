@@ -3,7 +3,7 @@
 import sys
 from collections import deque
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial, wraps
 from types import FunctionType, MethodType
 from weakref import ref
@@ -111,6 +111,36 @@ class _LossPlan:
     labels: torch.Tensor
     compact: bool = False
     bf16_metrics: bool = False
+    stock_tiles: bool = False
+    caches: list = field(default_factory=list)
+
+
+def _has_stock_step(trainer):
+    # Only library code may see the logits between forward and backward.
+    names = ("compute_loss", "training_step")
+    owners = [vars(cls)[name] for cls in type(trainer).__mro__ for name in names if name in vars(cls)]
+    return (
+        trainer.compute_loss_func is None
+        and vars(trainer).keys().isdisjoint(names)
+        and all(
+            getattr(f, "__globals__", {}).get("__name__", "").partition(".")[0] in ("halo", "trl", "transformers")
+            for f in owners
+        )
+    )
+
+
+def _release_caches(caches, device, needed):
+    """Drop projection outputs, which replay recomputes exactly, until ``needed`` bytes are available."""
+    free, _ = torch.cuda.mem_get_info(device)
+    short = needed - free - torch.cuda.memory_reserved(device) + torch.cuda.memory_allocated(device)
+    # Backward reaches the first layers last, so their caches would stay live longest.
+    for queue in (q for queues in caches for q in reversed(queues.values())):
+        for i, entry in enumerate(queue):
+            if short <= 0:
+                return
+            if entry is not None:
+                queue[i] = None
+                short -= entry.out.nbytes
 
 
 def _has_bf16_metrics(model):
@@ -154,7 +184,7 @@ class _SelectedLogprobs(torch.autograd.Function):
             del logps
         tiles = ()
         if replay is not None and fused:
-            public, tiles, ctx.cap = replay
+            public, tiles, ctx.cap, ctx.caches = replay
             ctx.public, ctx.version = ref(public), public._version
             logits = None
         ctx.save_for_backward(logits, indices, torch.cat(peaks) if fused else None, *tiles)
@@ -167,6 +197,10 @@ class _SelectedLogprobs(torch.autograd.Function):
             public = ctx.public()
             if public is not None and public._version != ctx.version:
                 raise RuntimeError("Muse logits were modified in place before loss backward.")
+            # Logits still held already count as allocated. From here backward adds at most three bf16 planes and a
+            # tile, even if the caller keeps the logits gradient or the graph: both gradients, and their concatenation.
+            vocab = tiles[0].size(1)
+            _release_caches(ctx.caches, grad.device, 6 * len(grad) * vocab + tiled_softcap.tile_bytes(vocab))
             if not torch.is_grad_enabled():
                 dx = selected_logprobs.tiled_logprobs_backward(tiles, indices, peaks, grad, ctx.cap)
                 return dx, None, None, None, None
@@ -243,6 +277,12 @@ def _has_frozen_head(model, labels):
 
 
 def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, **kwargs):
+    trainer_ref = getattr(model, "_checkpoint_trainer", None)
+    plan.stock_tiles = (
+        tiled_softcap.uses_multiple_tiles(labels.numel())
+        and _has_bf16_metrics(model)
+        and _has_stock_step(trainer_ref())
+    )
     outputs = model.model(input_ids=input_ids, **kwargs)
     hidden = slice_logits_to_keep(outputs.last_hidden_state, 0)
     options = {k: v for k, v in kwargs.items() if k in _TEXT_OPTIONS}
@@ -250,7 +290,7 @@ def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, *
         raise RuntimeError("Muse head or loss changed after budgeting for compact CE; unset HALO_MUSE_REPLAY.")
     if plan.compact and tiled_softcap.uses_multiple_tiles(labels.numel()):
         logits, tiles = tiled_softcap.tiled_softcap(model.lm_head(hidden), transform.logit_scale, transform.softcap)
-        options["_replay"] = logits, tiles, transform.softcap
+        options["_replay"] = logits, tiles, transform.softcap, plan.caches
     else:
         logits = transform.scale_logits(model.lm_head(hidden))
     return MuseGlimmerCausalLMOutputWithPast(
@@ -502,6 +542,8 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
                 ProjectionScope.shared.reset(scope)
                 _activation_pass.reset(token)
         queues = {projection: deque() for projection in projections}
+        if queues and (plan := _loss_plan.get()) is not None:
+            plan.caches.append(queues)
         passes = iter(((queues, False), (queues, True)))
         # Capture this graph's boundary before another microbatch retires the plan.
         whole = (replay_mlp, None) if queues and replay_mlp is not None else None
@@ -542,7 +584,13 @@ def _budget(config, tokens, device, plan=None, graph=None):
         # A batched shifted copy fits within the backward reserve unless metrics upcast.
         plane_bytes = 8 if plan.labels.size(0) == 1 or plan.bf16_metrics else 12
         chunk = min(plan.labels.size(1), logit_chunk_rows(config.vocab_size))
-        saved = config.vocab_size * ((16 - plane_bytes) * tokens - 12 * chunk)
+        scratch = 12 * chunk * config.vocab_size
+        if plan.stock_tiles and _activation_bytes(config, tokens) >= 2 * tokens * config.vocab_size:
+            # Tiled softcap backward frees each tanh tile as it writes the second gradient, so that plane is never extra.
+            # Logits and a shifted metrics copy stay charged. If a caller defeats the trade, loss backward drops caches
+            # and the decoder-layer reserve still covers the plane.
+            plane_bytes, scratch = 6, max(scratch, tiled_softcap.tile_bytes(config.vocab_size))
+        saved = config.vocab_size * (16 - plane_bytes) * tokens - scratch
         if saved > 0:
             plan.compact = True
             # Model storage and the compact loss workspace are already accounted for.

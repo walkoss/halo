@@ -530,10 +530,16 @@ def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monk
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 128)
     native = mlp_checkpoint._budget(config, 8, 0)
     monkeypatch.setattr(mlp_checkpoint, "_activation_bytes", lambda config, tokens: 4000)
-    for batch, bf16, saved in [(1, False, 8), (1, True, 8), (2, False, 4), (2, True, 8)]:
-        plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch), bf16_metrics=bf16)
-        assert mlp_checkpoint._budget(config, 8, 0, plan) == native + (8 * saved - 12) * 128
+    # One seven-row bf16 tile outweighs the single fp32 loss row.
+    monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "_ROWS", 7)
+    cases = [(1, False, False, 8), (1, True, False, 8), (2, False, False, 4), (2, True, False, 8)]
+    cases += [(1, False, True, 10), (2, True, True, 10)]
+    for batch, bf16, tiled, saved in cases:
+        plan = mlp_checkpoint._LossPlan(None, torch.zeros(batch, 8 // batch), bf16_metrics=bf16, stock_tiles=tiled)
+        scratch = 14 if tiled else 12
+        assert mlp_checkpoint._budget(config, 8, 0, plan) == native + (8 * saved - scratch) * 128
         assert plan.compact
+    plan.stock_tiles = False
 
     # A smaller transient layer lets the reserve scale with the uncommitted pool.
     remaining = 16000 - 8 * (2 * 8 * 2 + 8 * 128) - 12 * 128
@@ -541,6 +547,87 @@ def test_loss_budget_reserves_shifted_metrics_copy_and_checkpoint_workspace(monk
         monkeypatch.setattr(mlp_checkpoint, "_activation_bytes", lambda config, tokens, size=layer_bytes: size)
         reserve = max(layer_bytes, int(remaining * (1 - mlp_checkpoint.DENSE_BUDGET_FRACTION)))
         assert mlp_checkpoint._budget(config, 8, 0, plan) == remaining - reserve
+
+
+@pytest.mark.parametrize("capacity", [80, 141, 180, 268])
+@pytest.mark.parametrize("batch,length", [(64, 128), (4, 1024), (32, 1024), (7, 8192), (1, 16384), (2, 32768)])
+def test_tiled_budget_keeps_a_spare_plane_and_decoder_layer(monkeypatch, capacity, batch, length):
+    config = SimpleNamespace(
+        hidden_size=6656,
+        intermediate_size=19968,
+        num_hidden_layers=52,
+        num_attention_heads=32,
+        num_key_value_heads=2,
+        head_dim=128,
+        vocab_size=202048,
+    )
+    capacity, model, tokens = capacity << 30, 58 << 30, batch * length
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (capacity - model, capacity))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: model)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: model)
+    monkeypatch.setattr(mlp_checkpoint.selected_logprobs, "warmed_for", lambda device, vocab: True)
+    plan = mlp_checkpoint._LossPlan(None, torch.empty(batch, length, device="meta"), bf16_metrics=True)
+    assert mlp_checkpoint._activation_bytes(config, tokens) >= 2 * tokens * config.vocab_size
+    untiled = mlp_checkpoint._budget(config, tokens, 0, plan)
+    plan.stock_tiles = True
+    budget = mlp_checkpoint._budget(config, tokens, 0, plan)
+    plane = 2 * tokens * config.vocab_size
+    assert untiled <= budget <= untiled + plane
+    retained = model + max(budget, 0) + 2 * tokens * config.hidden_size * config.num_hidden_layers
+    # Tanh, its gradient, one tile in flight, and logits the caller still holds.
+    peak = retained + 3 * plane + mlp_checkpoint.tiled_softcap.tile_bytes(config.vocab_size)
+    assert budget <= 0 or peak + mlp_checkpoint._activation_bytes(config, tokens) <= capacity
+
+
+def test_released_caches_replay_exactly_and_stop_at_the_shortfall(monkeypatch):
+    torch.manual_seed(47)
+    bases = [nn.Linear(32, 8, bias=False).requires_grad_(False) for _ in range(3)]
+    x = torch.randn(5, 32, requires_grad=True)
+
+    def layer(x):
+        return sum(base(x).square() for base in bases)
+
+    expected = torch.autograd.grad(layer(x).sum(), x)[0]
+    for base in bases:
+        base.forward = MethodType(mlp_checkpoint._linear, base)
+    run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), bases)
+    size = 5 * 8 * 4
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (size, 10 * size))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 3 * size)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 2 * size)
+    for needed, dropped in ((2 * size, 0), (2 * size + 1, 1), (4 * size, 2), (9 * size, 3)):
+        plan = mlp_checkpoint._LossPlan(None, None)
+        token = mlp_checkpoint._loss_plan.set(plan)
+        try:
+            out = run(layer, x)
+        finally:
+            mlp_checkpoint._loss_plan.reset(token)
+        mlp_checkpoint._release_caches(plan.caches, x.device, needed)
+        with _Count() as count:
+            actual = torch.autograd.grad(out.sum(), x)[0]
+        assert count.calls == dropped
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_tiled_credit_requires_library_loss_and_step_methods():
+    stock = sft.DistributedSFTTrainer
+    trainer = stock.__new__(stock)
+    trainer.compute_loss_func = None
+    assert mlp_checkpoint._has_stock_step(trainer)
+    trainer.training_step = wraps(stock.training_step)(lambda *args: None)
+    assert not mlp_checkpoint._has_stock_step(trainer)
+    del trainer.training_step
+    trainer.compute_loss_func = lambda *args: None
+    assert not mlp_checkpoint._has_stock_step(trainer)
+
+    class Custom(stock):
+        @wraps(stock.compute_loss)
+        def compute_loss(self, *args, **kwargs):
+            return super().compute_loss(*args, **kwargs)
+
+    trainer = Custom.__new__(Custom)
+    trainer.compute_loss_func = None
+    assert not mlp_checkpoint._has_stock_step(trainer)
 
 
 def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
@@ -613,6 +700,7 @@ def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch,
     def authorize(*_):
         plan = mlp_checkpoint._loss_plan.get()
         if plan is not None:
+            assert not plan.stock_tiles  # No trainer vouches for what happens to the logits.
             plan.compact = True
 
     monkeypatch.setattr(decoder, "forward", capture)

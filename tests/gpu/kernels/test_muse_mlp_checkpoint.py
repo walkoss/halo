@@ -152,7 +152,7 @@ def _tiled_loss(device):
         z, tiles = tiled_softcap.tiled_softcap(raw, scale, cap)
         token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, ids, compact=True))
         try:
-            return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap))
+            return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap, []))
         finally:
             mlp_checkpoint._loss_plan.reset(token)
 
@@ -275,7 +275,20 @@ def _tuned_replay(device):
             assert kernel.call_count == launches + 1
         return out.detach(), grads, torch.cuda.get_rng_state(device)
 
-    torch.testing.assert_close(evaluate(cached, 1), evaluate(original, 2), rtol=0, atol=0)
+    def released(function, t):
+        plan = mlp_checkpoint._LossPlan(None, None)
+        token = mlp_checkpoint._loss_plan.set(plan)
+        try:
+            return cached(function, t)
+        finally:
+            mlp_checkpoint._loss_plan.reset(token)
+            mlp_checkpoint._release_caches(plan.caches, device, 1 << 60)
+
+    native = evaluate(original, 2)
+    for actual in (evaluate(cached, 1), evaluate(released, 2)):
+        for got, want in zip((actual[0], *actual[1]), (native[0], *native[1]), strict=True):
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+        assert torch.equal(actual[2], native[2])
     for weight in (*params[1:], base.weight, None):
         out = cached(layer, x)
         with torch.no_grad():

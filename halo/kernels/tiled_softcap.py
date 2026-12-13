@@ -97,6 +97,10 @@ def uses_multiple_tiles(rows):
     return rows > _ROWS
 
 
+def tile_bytes(vocab):
+    return 2 * _ROWS * vocab
+
+
 def warmed_for(device, vocab, scale, cap):
     return (device, vocab, scale, cap) in _warmed
 
