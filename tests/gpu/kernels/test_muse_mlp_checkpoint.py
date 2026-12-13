@@ -104,6 +104,41 @@ def _row_backward(device):
         torch.use_deterministic_algorithms(deterministic, warn_only=warn)
 
 
+def _row_reduction(device):
+    rng = torch.cuda.get_rng_state(device)
+    # Main tiles alone, then each tail shape: one partial pass, two passes, and four values short of a full tile.
+    for vocab in (16384, 100004, 202048, 262140):
+        selected_logprobs.warm_selected_logprobs(device, vocab)
+        assert torch.equal(rng, torch.cuda.get_rng_state(device))
+        gen = torch.Generator(device).manual_seed(vocab)
+        x = torch.randn((257, vocab), generator=gen, device=device)
+        # From one dominant class to a nearly uniform row, plus ties and the extremes of the softcap.
+        x = x * torch.linspace(0.01, 6, 257, device=device)[:, None]
+        x[::2, 7] += 12
+        x = (20 * torch.tanh(x / 20)).bfloat16()
+        x[0], x[1] = 0, -20
+        x[1, -1] = 20
+        x[2, 0] = -0.0
+        i = torch.randint(vocab, (257, 1), generator=gen, device=device)
+        i[1] = vocab - 1
+        logps = x.float().log_softmax(-1)
+        expected = logps.gather(1, i), selected_logprobs.logprob_peaks(x, logps)
+        del logps
+        # Row chunks no longer bound the reduction, so no fp32 vocabulary plane may appear.
+        torch.cuda.reset_peak_memory_stats(device)
+        before = torch.cuda.memory_allocated(device)
+        actual = selected_logprobs.selected_logprobs(x, i, 11)
+        assert torch.cuda.max_memory_allocated(device) - before < 4 * vocab
+        for name, got, want in zip(("values", "peaks"), actual, expected, strict=True):
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), f"{name} at {vocab}"
+    # Neither row layout follows the streaming kernel's addition order.
+    with patch.object(selected_logprobs, "_launch_forward", side_effect=AssertionError("Unsupported row layout")):
+        for vocab in (4096, 20001):
+            selected_logprobs.warm_selected_logprobs(device, vocab)
+            x = torch.randn((8, vocab), device=device, dtype=torch.bfloat16)
+            assert selected_logprobs.selected_logprobs(x, i[:8] % vocab, 3)[1] is not None
+
+
 def _compact_loss(device):
     vocab = 202048
     selected_logprobs.warm_selected_logprobs(device, vocab)
@@ -149,7 +184,9 @@ def _tiled_loss(device):
         if not tiled:
             z = (raw * scale / cap).tanh() * cap
             return z, ForCausalLMLoss(z, ids, vocab)
+        storage = raw.data_ptr()
         z, tiles = tiled_softcap.tiled_softcap(raw, scale, cap)
+        assert z.data_ptr() == storage, "Softcap copied the head projection"
         token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, ids, compact=True))
         try:
             return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap, []))
@@ -596,6 +633,7 @@ def _qwen_activation(device):
 def run(ctx):
     torch.manual_seed(47)
     checks = {}
+    record_check(checks, "row_reduction", partial(_row_reduction, ctx.device))
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "tiled_loss", partial(_tiled_loss, ctx.device))
     record_check(checks, "row_backward", partial(_row_backward, ctx.device))

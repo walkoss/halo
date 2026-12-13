@@ -1,4 +1,4 @@
-"""Wide-row CUDA log-softmax backward with one selected class per row."""
+"""Wide-row CUDA log-softmax with one selected class per row, without an fp32 vocabulary plane."""
 
 import torch
 import triton
@@ -32,6 +32,41 @@ def _backward(X, Index, Peaks, G, Out, V: tl.constexpr, BLOCK: tl.constexpr, CAP
     tl.store(Out + offset, dx.to(tl.bfloat16), col < V)
 
 
+@triton.jit
+def _halve(v, ROWS: tl.constexpr, N: tl.constexpr):
+    return tl.sum(tl.reshape(v, (ROWS, 2, N)), 1)
+
+
+@triton.jit
+def _forward(X, Index, Values, Peaks, V: tl.constexpr):
+    row = tl.program_id(0)
+    X += row.to(tl.int64) * V
+    i = tl.arange(0, 4096)
+    maximum = -float("inf")
+    for start in range(0, V, 4096):
+        x = tl.load(X + start + i, start + i < V, -float("inf")).to(tl.float32)
+        maximum = tl.maximum(maximum, tl.max(x, 0))
+    # ATen gives each of 1,024 threads four consecutive values at a time, then single values from the tail.
+    acc = tl.zeros((1024,), tl.float32)
+    for start in range(0, V // 4096 * 4096, 4096):
+        p = libdevice.exp(tl.load(X + start + i).to(tl.float32) - maximum)
+        even, odd = tl.split(tl.reshape(p, (1024, 2, 2)))
+        a, c = tl.split(even)
+        b, d = tl.split(odd)
+        acc = (((acc + a) + b) + c) + d
+    for start in range(V // 4096 * 4096, V, 1024):
+        col = start + tl.arange(0, 1024)
+        acc += libdevice.exp(tl.load(X + col, col < V, -float("inf")).to(tl.float32) - maximum)
+    # It reduces 32 lanes per warp, then 32 warps, always adding the upper half to the lower.
+    acc = _halve(_halve(_halve(_halve(_halve(acc, 32, 16), 32, 8), 32, 4), 32, 2), 32, 1)
+    acc = _halve(_halve(_halve(_halve(_halve(acc, 1, 16), 1, 8), 1, 4), 1, 2), 1, 1)
+    logsum = libdevice.log(tl.sum(tl.reshape(acc, (1,)), 0))
+    target = tl.load(X + tl.load(Index + row)).to(tl.float32)
+    tl.store(Values + row, (target - maximum) - logsum)
+    tl.store(Peaks + 2 * row, maximum)
+    tl.store(Peaks + 2 * row + 1, 0.0 - logsum)
+
+
 def _row_input(x, name, shape, dtype, device):
     if x.shape != shape or x.dtype != dtype or x.device != device or x.layout != torch.strided:
         raise ValueError(f"Selected log-softmax backward requires strided {name}: {shape}, {dtype} on {device}.")
@@ -47,6 +82,34 @@ def _launch_backward(logits, indices, peaks, grad, out=None, cap=None):
             logits, indices, peaks, grad, out, vocab, _BLOCK, cap, enable_reflect_ftz=False, enable_fp_fusion=True
         )
     return out
+
+
+def _launch_forward(logits, indices):
+    rows, vocab = logits.shape
+    values, peaks = (torch.empty((rows, n), dtype=torch.float32, device=logits.device) for n in (1, 2))
+    with torch.cuda.device(logits.device):
+        _forward[(rows,)](logits, indices, values, peaks, vocab, enable_reflect_ftz=False)
+    return values, peaks
+
+
+def _supports_row_reduction(vocab):
+    # ATen sums narrower fp32 rows from registers or shared memory, and misaligned rows, in another order.
+    return vocab >= 16384 and vocab % 4 == 0
+
+
+def selected_logprobs(logits, indices, rows):
+    """``(logps, peaks)`` of native fp32 log-softmax. ``peaks`` is ``None`` without the warmed backward kernel."""
+    fused = has_warmed_logprobs(logits, indices)
+    if fused and _supports_row_reduction(logits.size(1)):
+        return _launch_forward(logits, indices)
+    values, peaks = [], []
+    for x, i in zip(logits.split(rows), indices.split(rows), strict=True):
+        logps = x.float().log_softmax(-1)
+        values.append(logps.gather(1, i))
+        if fused:
+            peaks.append(logprob_peaks(x, logps))
+        del logps
+    return torch.cat(values), torch.cat(peaks) if fused else None
 
 
 def logprob_peaks(logits, logps):
@@ -104,7 +167,7 @@ def has_warmed_logprobs(logits, indices):
 
 
 def warm_selected_logprobs(device, vocab):
-    """Warm and verify the wide-row CUDA epilogue without consuming training RNG."""
+    """Warm and verify the wide-row CUDA reduction and epilogue without consuming training RNG."""
     if device.type != "cuda" or vocab <= 2048 or (device, vocab) in _warmed:
         return
     # A nearly certain target exposes FMA rounding; the tail tests subnormal expf.
@@ -119,4 +182,20 @@ def warm_selected_logprobs(device, vocab):
     actual = _launch_backward(x, index, logprob_peaks(x, logps), g)
     if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
         raise RuntimeError("Selected log-softmax backward differs from native CUDA; unset HALO_MUSE_REPLAY.")
+    if _supports_row_reduction(vocab):
+        # At 202,048 classes the terms below each peak sum to between 0.04 and 15, so the logarithm still shows the
+        # last bits of the sum. A changed addition order alters about half of these rows.
+        gen = torch.Generator(device).manual_seed(0)
+        x = (
+            torch.randn((64, vocab), generator=gen, device=device)
+            + torch.linspace(-16, -10, 64, device=device)[:, None]
+        )
+        index = torch.arange(64, device=device)[:, None] * (vocab // 64)
+        x = x.bfloat16().scatter_(1, index, 0.0)
+        logps = x.float().log_softmax(-1)
+        index = index.flip(0)
+        expected = logps.gather(1, index), logprob_peaks(x, logps)
+        for got, want in zip(_launch_forward(x, index), expected, strict=True):
+            if not torch.equal(got.view(torch.int32), want.view(torch.int32)):
+                raise RuntimeError("Selected log-softmax differs from native CUDA; unset HALO_MUSE_REPLAY.")
     _warmed.add((x.device, vocab))

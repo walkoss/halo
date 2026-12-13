@@ -178,21 +178,14 @@ class _SelectedLogprobs(torch.autograd.Function):
     def forward(ctx, logits, indices, rows, direct_nll=False, replay=None):
         ctx.rows = rows
         ctx.direct_nll = direct_nll
-        fused = selected_logprobs.has_warmed_logprobs(logits, indices)
-        values, peaks = [], []
-        for x, i in zip(logits.split(rows), indices.split(rows), strict=True):
-            logps = x.float().log_softmax(-1)
-            values.append(logps.gather(1, i))
-            if fused:
-                peaks.append(selected_logprobs.logprob_peaks(x, logps))
-            del logps
+        values, peaks = selected_logprobs.selected_logprobs(logits, indices, rows)
         tiles = ()
-        if replay is not None and fused:
+        if replay is not None and peaks is not None:
             public, tiles, ctx.cap, ctx.caches = replay
             ctx.public, ctx.version = ref(public), public._version
             logits = None
-        ctx.save_for_backward(logits, indices, torch.cat(peaks) if fused else None, *tiles)
-        return torch.cat(values)
+        ctx.save_for_backward(logits, indices, peaks, *tiles)
+        return values
 
     @staticmethod
     def backward(ctx, grad):

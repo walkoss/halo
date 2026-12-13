@@ -25,8 +25,9 @@ def _cap(X, G, Out, n, SCALE: tl.constexpr, CAP: tl.constexpr, B: tl.constexpr):
     if G is None:
         u = _scale(_scale(x, SCALE), 1.0 / CAP)
         t = libdevice.tanh(u.to(tl.float32)).to(tl.bfloat16)
-        tl.store(X + i, t, i < n)
-        out = _scale(t, CAP)
+        # The head projection becomes the public logits. Out keeps tanh for backward.
+        tl.store(X + i, _scale(t, CAP), i < n)
+        out = t
     else:
         dy = _scale(tl.load(G + i, i < n, 0), CAP)
         slope = tl.full((B,), 1, tl.bfloat16) - (x * x).to(tl.bfloat16)
@@ -44,16 +45,15 @@ def _launch(x, dy, out, scale, cap):
 
 class _TiledSoftcap(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, shape, scale, cap, *copies):
-        # Only the private clones change. Returning tanh preserves its edge for double backward.
-        ctx.mark_dirty(*copies)
+    def forward(ctx, raw, scale, cap, *edges):
+        # ``edges`` view ``raw`` and carry one gradient per tile. Returning tanh preserves its edge for double backward.
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(*copies)
+        tiles = [torch.empty_like(x) for x in edges]
+        ctx.save_for_backward(*tiles)
         ctx.scale, ctx.cap = scale, cap
-        out = copies[0].new_empty(shape)
-        for x, y in zip(copies, out.view(-1, shape[-1]).split(_ROWS), strict=True):
-            _launch(x, None, y, scale, cap)
-        return out, *copies
+        for x, t in zip(edges, tiles, strict=True):
+            _launch(x, None, t, scale, cap)
+        return raw.detach(), *tiles
 
     @staticmethod
     def backward(ctx, dy, *dt):
@@ -82,13 +82,12 @@ class _TiledSoftcap(torch.autograd.Function):
 
 
 def tiled_softcap(raw, scale, cap):
-    """Consume a fresh head projection; keep the full native GEMM and split backward's contiguous gradient."""
+    """Cap a fresh head projection in place, as nothing saves its value; keep the full native GEMM and split backward's
+    contiguous gradient."""
     if type(raw) is not torch.Tensor or not raw.is_cuda or raw.dtype != torch.bfloat16 or not raw.is_contiguous():
         raise RuntimeError("Expected a contiguous CUDA bf16 head projection; unset HALO_MUSE_REPLAY.")
-    shape = raw.shape
-    copies = tuple(x.clone() for x in raw.view(-1, shape[-1]).split(_ROWS))
-    del raw
-    logits, *tiles = _TiledSoftcap.apply(shape, scale, cap, *copies)
+    edges = raw.view(-1, raw.size(-1)).split(_ROWS)
+    logits, *tiles = _TiledSoftcap.apply(raw.detach(), scale, cap, *edges)
     return logits, tuple(tiles)
 
 
@@ -115,7 +114,7 @@ def warm_tiled_softcap(device, vocab, scale, cap):
         x = torch.arange(-32768, 32768, device=device).short().view(torch.bfloat16).view(1, -1)
         x.masked_fill_(~x.isfinite(), 0).requires_grad_()
         expected = torch.tanh(x * scale / cap) * cap
-        actual, _ = tiled_softcap(x, scale, cap)
+        actual, _ = tiled_softcap(x.clone(), scale, cap)
         dy = torch.linspace(-3, 3, x.numel(), device=device).bfloat16().view_as(x)
         (dx,) = torch.autograd.grad(actual, x, dy)
         (native,) = torch.autograd.grad(expected, x, dy)
