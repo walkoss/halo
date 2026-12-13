@@ -35,6 +35,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3MLP,
     Qwen3Model,
 )
+from trl.trainer import utils as trl_utils
 
 from halo.kernels import selected_logprobs, tiled_softcap
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
@@ -102,6 +103,10 @@ _CACHE_ORDER = (
     ("self_attn", "o_proj"),
 )
 
+# Device share left unplanned once each phase of a tiled step is charged in full. Half covers allocator fragmentation
+# and is checked again at run time; half absorbs drift in estimates, other processes and later allocations.
+_PHASED_SLACK = 0.075
+
 _activation_pass = ContextVar("activation_pass", default=None)
 _loss_plan = ContextVar("loss_plan", default=None)
 
@@ -113,6 +118,9 @@ class _LossPlan:
     compact: bool = False
     bf16_metrics: bool = False
     stock_tiles: bool = False
+    phased: bool = False
+    head_bytes: int = 0
+    spare: int = 0
     caches: list = field(default_factory=list)
 
 
@@ -127,6 +135,23 @@ def _has_stock_loss(trainer):
             for f in owners
         )
     )
+
+
+def _has_inplace_metrics(trainer):
+    # SFT metrics read a shifted view of the logits. Only the fused entropy kernel takes its strides without a copy.
+    owner = next(cls for cls in type(trainer).__mro__ if "compute_loss" in vars(cls))
+    return (
+        owner.__module__ in ("halo.trainers.sft", "trl.trainer.sft_trainer")
+        and getattr(trl_utils, "_fused_logprob_entropy", None) is not None
+    )
+
+
+def _has_expandable_pool(device):
+    """Only expandable segments let the allocator unmap free pages inside a segment when the device runs short."""
+    if device.type != "cuda" or torch.cuda.memory.get_allocator_backend() != "native":
+        return False
+    segments = [s for s in torch.cuda.memory_snapshot(include_traces=False) if s.get("device") == device.index]
+    return bool(segments) and all(s.get("is_expandable") is True for s in segments)
 
 
 def _release_caches(caches, device, needed):
@@ -171,6 +196,14 @@ def _has_bf16_metrics(model):
     )
 
 
+def _keeps_graph(ctx):
+    # maybe_clear_saved_tensors clears them only in a backward that will not retain the graph.
+    try:
+        return bool(ctx.saved_tensors)
+    except RuntimeError:
+        return False
+
+
 class _SelectedLogprobs(torch.autograd.Function):
     """Replay native fp32 log-softmax directly into one contiguous bf16 logits gradient."""
 
@@ -181,7 +214,7 @@ class _SelectedLogprobs(torch.autograd.Function):
         values, peaks = selected_logprobs.selected_logprobs(logits, indices, rows)
         tiles = ()
         if replay is not None and peaks is not None:
-            public, tiles, ctx.cap, ctx.caches = replay
+            public, tiles, ctx.cap, ctx.caches, ctx.spare = replay
             ctx.public, ctx.version = ref(public), public._version
             logits = None
         ctx.save_for_backward(logits, indices, peaks, *tiles)
@@ -196,8 +229,14 @@ class _SelectedLogprobs(torch.autograd.Function):
                 raise RuntimeError("Muse logits were modified in place before loss backward.")
             # Logits still held already count as allocated. From here backward adds at most three bf16 planes and a
             # tile, even if the caller keeps the logits gradient or the graph: both gradients, and their concatenation.
+            # A phased plan knows the library loss dropped the logits, so a single-use graph adds only the first gradient.
+            planes = 3
+            if ctx.spare and public is None:
+                ctx.maybe_clear_saved_tensors()
+                planes = 3 if _keeps_graph(ctx) else 1
             vocab = tiles[0].size(1)
-            _release_caches(ctx.caches, grad.device, 6 * len(grad) * vocab + tiled_softcap.tile_bytes(vocab))
+            needed = 2 * planes * len(grad) * vocab + tiled_softcap.tile_bytes(vocab) + ctx.spare
+            _release_caches(ctx.caches, grad.device, needed)
             if not torch.is_grad_enabled():
                 dx = selected_logprobs.tiled_logprobs_backward(tiles, indices, peaks, grad, ctx.cap)
                 return dx, None, None, None, None
@@ -278,16 +317,19 @@ def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, *
     plan.stock_tiles = (
         tiled_softcap.uses_multiple_tiles(labels.numel())
         and _has_bf16_metrics(model)
-        and _has_stock_loss(trainer_ref())
+        and _has_stock_loss(trainer := trainer_ref())
     )
+    plan.phased = plan.stock_tiles and model._expandable_pool and _has_inplace_metrics(trainer)
     outputs = model.model(input_ids=input_ids, **kwargs)
     hidden = slice_logits_to_keep(outputs.last_hidden_state, 0)
     options = {k: v for k, v in kwargs.items() if k in _TEXT_OPTIONS}
     if plan.compact and (model.loss_function is not _causal_loss or not _has_frozen_head(model, labels)):
         raise RuntimeError("Muse head or loss changed after budgeting for compact CE; unset HALO_MUSE_REPLAY.")
     if plan.compact and tiled_softcap.uses_multiple_tiles(labels.numel()):
+        if plan.spare:
+            _release_caches(plan.caches, labels.device, plan.head_bytes + plan.spare)
         logits, tiles = tiled_softcap.tiled_softcap(model.lm_head(hidden), transform.logit_scale, transform.softcap)
-        options["_replay"] = logits, tiles, transform.softcap, plan.caches
+        options["_replay"] = logits, tiles, transform.softcap, plan.caches, plan.spare
     else:
         logits = transform.scale_logits(model.lm_head(hidden))
     return MuseGlimmerCausalLMOutputWithPast(
@@ -357,6 +399,7 @@ def _install_compact_loss(model, trainer=None):
     model._checkpoint_trainer = ref(trainer) if trainer is not None else None
     if "forward" not in vars(model) and model.loss_function is ForCausalLMLoss:
         vocab = model.model.language_model.config.vocab_size
+        model._expandable_pool = _has_expandable_pool(model.device)
         selected_logprobs.warm_selected_logprobs(model.device, vocab)
         transform = MuseHeadTransform.transform(model.config)
         tiled_softcap.warm_tiled_softcap(model.device, vocab, transform.logit_scale, transform.softcap)
@@ -599,6 +642,15 @@ def _budget(config, tokens, device, plan=None, graph=None):
             remaining = available - working + saved
             reserve = max(int(remaining * (1 - DENSE_BUDGET_FRACTION)), _activation_bytes(config, tokens))
             budget = max(budget + saved, remaining - reserve)
+            if plan.phased and plane_bytes == 6:
+                # Replay starts after both vocabulary planes are freed, so charge the larger phase, not their sum.
+                # The final norm also keeps its fp32 input and its output live through the loss.
+                plan.head_bytes = 4 * tokens * config.vocab_size + scratch
+                inputs = 2 * tokens * config.hidden_size * (config.num_hidden_layers + 3)
+                peak = max(plan.head_bytes, _activation_bytes(config, tokens))
+                slack = int(capacity * _PHASED_SLACK)
+                if (phased := available - inputs - peak - slack) > budget:
+                    budget, plan.spare = phased, slack // 2
     return budget
 
 

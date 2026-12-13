@@ -211,7 +211,7 @@ def _tiled_loss(device):
     labels = torch.randint(vocab, x.shape[:2], device=device)
     labels[:, 1:4] = -100
 
-    def forward(tiled, ids):
+    def forward(tiled, ids, spare=0):
         raw = x @ w.T
         if not tiled:
             z = (raw * scale / cap).tanh() * cap
@@ -221,7 +221,7 @@ def _tiled_loss(device):
         assert z.data_ptr() == storage, "Softcap copied the head projection"
         token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, ids, compact=True))
         try:
-            return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap, []))
+            return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap, [], spare))
         finally:
             mlp_checkpoint._loss_plan.reset(token)
 
@@ -258,6 +258,15 @@ def _tiled_loss(device):
     ) as run:
         torch.autograd.grad(loss, x)
         run.assert_called_once()
+
+    for held, retain in ((False, False), (False, True), (True, False)):
+        z, loss = forward(True, labels, spare=7)
+        if not held:
+            del z
+        with patch.object(mlp_checkpoint, "_release_caches") as release:
+            torch.autograd.grad(loss, x, retain_graph=retain)
+        planes = 3 if held or retain else 1
+        assert release.call_args.args[2] == 2 * planes * labels.numel() * vocab + tiled_softcap.tile_bytes(vocab) + 7
 
 
 class _ProjectionCalls(TorchDispatchMode):

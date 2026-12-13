@@ -579,6 +579,53 @@ def test_tiled_budget_keeps_a_spare_plane_and_decoder_layer(monkeypatch, capacit
     peak = retained + 3 * plane + mlp_checkpoint.tiled_softcap.tile_bytes(config.vocab_size)
     assert budget <= 0 or peak + mlp_checkpoint._activation_bytes(config, tokens) <= capacity
 
+    plan.phased = True
+    phased = mlp_checkpoint._budget(config, tokens, 0, plan)
+    assert phased >= budget and bool(plan.spare) == (phased > budget)
+    if plan.spare:
+        # Layer inputs, the final norm's fp32 input and its output outlive the decoder.
+        retained = model + phased + 2 * tokens * config.hidden_size * (config.num_hidden_layers + 3)
+        chunk = 12 * min(length, logprobs.logit_chunk_rows(config.vocab_size)) * config.vocab_size
+        loss = retained + 2 * plane + max(chunk, mlp_checkpoint.tiled_softcap.tile_bytes(config.vocab_size))
+        replay = retained + mlp_checkpoint._activation_bytes(config, tokens)
+        assert max(loss, replay) <= capacity - 2 * plan.spare
+        assert 2 * plan.spare >= 0.07 * capacity
+        # Undisturbed, both run-time checks pass with half the slack to spare.
+        assert capacity - retained >= plan.head_bytes + 2 * plan.spare
+
+
+def test_expandable_pool_requires_every_segment_to_shrink(monkeypatch):
+    device = torch.device("cuda:0")
+    segments = [{"device": 0, "is_expandable": True}, {"device": 1, "is_expandable": False}]
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces: segments)
+    assert mlp_checkpoint._has_expandable_pool(device)
+    assert not mlp_checkpoint._has_expandable_pool(torch.device("cpu"))
+    assert not mlp_checkpoint._has_expandable_pool(torch.device("cuda:2"))
+    segments.append({"device": 0, "is_expandable": False})
+    assert not mlp_checkpoint._has_expandable_pool(device)
+
+
+def test_loss_backward_detects_a_retained_graph():
+    kept = []
+
+    class Probe(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.save_for_backward(x)
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.maybe_clear_saved_tensors()
+            kept.append(mlp_checkpoint._keeps_graph(ctx))
+            return grad
+
+    out = Probe.apply(torch.ones(2, requires_grad=True)).sum()
+    out.backward(retain_graph=True)
+    out.backward()
+    assert kept == [True, False]
+
 
 def test_released_caches_replay_exactly_and_stop_at_the_shortfall(monkeypatch):
     torch.manual_seed(47)
@@ -653,6 +700,16 @@ def test_tiled_credit_requires_library_loss_methods():
     assert not mlp_checkpoint._has_stock_loss(trainer)
 
 
+def test_phased_budget_requires_metrics_that_do_not_copy_logits(monkeypatch):
+    monkeypatch.setattr(mlp_checkpoint.trl_utils, "_fused_logprob_entropy", object())
+    stock = sft.DistributedSFTTrainer
+    assert mlp_checkpoint._has_inplace_metrics(stock.__new__(stock))
+    other = type("Other", (stock,), {"compute_loss": stock.compute_loss})
+    assert not mlp_checkpoint._has_inplace_metrics(other.__new__(other))
+    monkeypatch.setattr(mlp_checkpoint.trl_utils, "_fused_logprob_entropy", None)
+    assert not mlp_checkpoint._has_inplace_metrics(stock.__new__(stock))
+
+
 def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
     outer = get_peft_model(model, LoraConfig(task_type="CAUSAL_LM", target_modules=["down_proj"]))
@@ -724,8 +781,10 @@ def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch,
         plan = mlp_checkpoint._loss_plan.get()
         if plan is not None:
             assert not plan.stock_tiles  # No trainer vouches for what happens to the logits.
-            plan.compact = True
+            plan.compact, plan.head_bytes, plan.spare = True, 5, 2
 
+    released = []
+    monkeypatch.setattr(mlp_checkpoint, "_release_caches", lambda caches, device, needed: released.append(needed))
     monkeypatch.setattr(decoder, "forward", capture)
     monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "tiled_softcap", cap)
     with model.model.language_model.register_forward_pre_hook(authorize):
@@ -745,7 +804,7 @@ def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch,
         model.lm_head.bias = bias
         model(**options, **metadata).loss.backward()
         assert bias.grad is not None
-    assert calls == [True]
+    assert calls == [True] and released == [7]  # Checked once, before the tiled head.
 
 
 def test_compact_loss_leaves_muse_logits_and_custom_loss_untouched():
