@@ -179,6 +179,7 @@ class DecoderGraph:
         self.weights = tuple(p for p in model.layers.parameters() if p.requires_grad)
         self.pending = None
         self.replays = 0
+        self.prepare = None
         self.stream = torch.cuda.current_stream(model.device)
         self.positions = torch.arange(length, device=model.device)[None]
         self.bounds = torch.tensor([0, length], device=model.device, dtype=torch.int32)
@@ -220,7 +221,11 @@ class DecoderGraph:
     def forward(self, *args, **kwargs):
         model = self.model()
         x = kwargs.get("inputs_embeds")
-        if args or not self._matches(x, kwargs) or not self.unchanged():
+        ready = not args and self._matches(x, kwargs) and self.unchanged()
+        if self.prepare is not None and not self.prepare(self, args, kwargs, ready):
+            # Eager planning may have installed the first matching set of checkpoints.
+            ready = not args and self._matches(x, kwargs) and self.unchanged()
+        if not ready:
             return type(model).forward(model, *args, **kwargs)
         out = _Replay.apply(self, x, *self.weights)
         self.replays += 1
@@ -313,7 +318,7 @@ def capture_decoder(model, length, activate, hooks):
                     restore.callback(vars(layer).pop, key, None)
             layer.gradient_checkpointing = True
             layer._gradient_checkpointing_func = activate(layer, partial(checkpoint, use_reentrant=False))
-        # Activation installs a persistent MLP forward but renews the checkpoint wrapper
-        # each microbatch. Pin the former here and check the latter by policy in _matches.
+        # Pin the MLP forward here and check the live checkpoint policy in _matches.
         graph = DecoderGraph(model, length, hooks, _Surface(model))
     model.forward = graph.forward
+    return graph

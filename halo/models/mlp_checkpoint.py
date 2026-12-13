@@ -36,7 +36,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from halo.kernels import selected_logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
-from halo.models.decoder_graph import capture_decoder
+from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.lora_projection import CachedProjection, ProjectionScope
 
@@ -603,7 +603,16 @@ def _activation_checkpoint(layer, original):
     return _selective_checkpoint(original, [], activation=module)
 
 
-def _prepare(model, args, kwargs):
+def _plain_checkpoint(current):
+    return (
+        type(current) is partial
+        and current.func is checkpoint
+        and not current.args
+        and current.keywords == {"use_reentrant": False}
+    )
+
+
+def _prepare_eager(model, args, kwargs):
     layers = []
     for layer in model.layers:
         current = getattr(layer, "_gradient_checkpointing_func", None)
@@ -615,13 +624,7 @@ def _prepare(model, args, kwargs):
             installed.admit = None
             if current is installed:
                 current = layer._gradient_checkpointing_func = installed.projection_checkpoint
-        if (
-            getattr(layer, "gradient_checkpointing", False)
-            and type(current) is partial
-            and current.func is checkpoint
-            and not current.args
-            and current.keywords == {"use_reentrant": False}
-        ):
+        if getattr(layer, "gradient_checkpointing", False) and _plain_checkpoint(current):
             layers.append(layer)
     if not model.training or not torch.is_grad_enabled() or torch.compiler.is_compiling():
         return
@@ -687,6 +690,51 @@ def _prepare(model, args, kwargs):
         )
 
 
+def _prepare(model, args, kwargs):
+    forward = vars(model).get("forward")
+    if (
+        getattr(forward, "__func__", None) is DecoderGraph.forward
+        and forward.__self__.prepare is not None
+        and not _has_decoder_hooks(model)
+    ):
+        return  # Validate and plan together at dispatch, after all pre-hooks.
+    _prepare_eager(model, args, kwargs)
+
+
+def _prepare_graph(retained, required, ranks, graph, args, kwargs, ready):
+    model = graph.model()
+    if _prepare not in model._forward_pre_hooks.values() or _has_decoder_hooks(model):
+        return False
+    plan = _loss_plan.get()
+    cfg = model.config
+    # The live surface pins the module edges, adapter state and tensor layouts.
+    # Check the remaining planner inputs before reusing the all-activation wrappers.
+    if (
+        ready
+        and plan is not None
+        and plan.decoder is model
+        and plan.labels.shape == graph.shape[:2]
+        and plan.labels.device == model.device == graph.positions.device
+        and not (torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1)
+        and cfg.model_type != "qwen3"
+        and _activation_bytes(cfg, graph.shape[1]) == retained
+        and all(a.out_features == rank for a, rank in ranks)
+        and all(
+            layer.self_attn.config is cfg
+            and _has_plain_silu(layer.mlp.act_fn)
+            and _plain_checkpoint(layer._gradient_checkpointing_func.projection_checkpoint)
+            for layer in model.layers
+        )
+    ):
+        tokens = graph.shape[1]
+        compact = plan.compact
+        if _budget(cfg, tokens, model.device, plan) >= required:
+            return True
+        plan.compact = compact
+    _prepare_eager(model, args, kwargs)
+    return False
+
+
 def _warm_decoder_graph(model, trainer):
     cfg = model.config
     length = trainer.args.max_length
@@ -716,8 +764,12 @@ def _warm_decoder_graph(model, trainer):
     if not costs or len(weights) != 2 * 7 * len(model.layers):
         return
     adapters = sum(p.numel() for p in weights)
-    if 2 * (retained + sum(costs.values())) + 16 * adapters <= _budget(cfg, length, model.device):
-        capture_decoder(model, length, _activation_checkpoint, _has_decoder_hooks)
+    required = retained + sum(costs.values())
+    if 2 * required + 16 * adapters <= _budget(cfg, length, model.device):
+        graph = capture_decoder(model, length, _activation_checkpoint, _has_decoder_hooks)
+        if graph is not None:
+            ranks = [(a, a.out_features) for m, _ in graph.surface.adapters for a in m.lora_A.values()]
+            graph.prepare = partial(_prepare_graph, retained, required, ranks)
 
 
 def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:

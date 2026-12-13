@@ -82,13 +82,20 @@ def run(ctx):
             for param, grad in zip(params, grads, strict=True):
                 param.add_(grad, alpha=-0.1)
     assert all(torch.equal(g, copy) for g, copy in saved)
+    wrappers = tuple(layer._gradient_checkpointing_func for layer in decoder.layers)
     first = forward()
+    if cfg._attn_implementation == "flash_attention_4":
+        assert wrappers == tuple(layer._gradient_checkpointing_func for layer in decoder.layers)
     second = forward()
     assert graph.replays == 3
     torch.autograd.grad(second.loss, params)
     torch.autograd.grad(first.loss, params, retain_graph=True)
     with pytest.raises(RuntimeError, match="one first-order backward"):
         torch.autograd.grad(first.loss, params)
+    with patch.object(mlp_checkpoint, "_budget", return_value=0):
+        forward()
+        assert graph.replays == 3
+        assert all(not hasattr(layer._gradient_checkpointing_func, "activation") for layer in decoder.layers)
     adapter = decoder.layers[0].mlp.down_proj
     with adapter.register_forward_hook(lambda *_: None):
         forward()
