@@ -18,8 +18,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 from transformers.activations import SiLUActivation
 from transformers.loss.loss_utils import ForCausalLMLoss
+from transformers.modeling_utils import slice_logits_to_keep
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
+    MuseGlimmerCausalLMOutputWithPast,
     MuseGlimmerForConditionalGeneration,
+    MuseGlimmerModel,
     MuseGlimmerTextAttention,
     MuseGlimmerTextDecoderLayer,
     MuseGlimmerTextMLP,
@@ -33,18 +36,23 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3Model,
 )
 
-from halo.kernels import selected_logprobs
+from halo.kernels import selected_logprobs, tiled_softcap
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.centered_rms_norm import fuses_residuals
 from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
+from halo.models.head_transform import MuseHeadTransform
 from halo.models.lora_projection import CachedProjection, ProjectionScope, joined_input
 
 
-def _stock_forward(cls):
+def _stock_forward(cls, *, transformers_decorators=False):
     # A pre-import wrapper can copy the method's metadata, but not its code origin via wraps.
-    forward = vars(cls).get("forward")
+    original = forward = vars(cls).get("forward")
+    while transformers_decorators and isinstance(forward, FunctionType) and hasattr(forward, "__wrapped__"):
+        if not forward.__globals__.get("__name__", "").startswith("transformers."):
+            return None
+        forward = forward.__wrapped__
     if (
         isinstance(forward, FunctionType)
         and not hasattr(forward, "__wrapped__")
@@ -52,7 +60,7 @@ def _stock_forward(cls):
         and forward.__qualname__ == forward.__code__.co_qualname == f"{cls.__qualname__}.forward"
         and forward.__code__.co_filename == getattr(sys.modules.get(cls.__module__), "__file__", None)
     ):
-        return forward
+        return original
     return None
 
 
@@ -62,6 +70,23 @@ _DECODER_FORWARDS = tuple(
 )
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
+)
+_MUSE_FORWARD = _stock_forward(MuseGlimmerForConditionalGeneration, transformers_decorators=True)
+_MUSE_BACKBONE_FORWARD = _stock_forward(MuseGlimmerModel, transformers_decorators=True)
+_LINEAR_FORWARD = _stock_forward(nn.Linear)
+_TEXT_OPTIONS = frozenset(
+    (
+        "output_attentions",
+        "output_hidden_states",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+        "seq_idx",
+    )
+)
+_TEXT_KWARGS = _TEXT_OPTIONS.union(
+    ("input_ids", "labels", "attention_mask", "position_ids", "use_cache", "inputs_embeds", "return_dict")
 )
 _MUSE_ATTENTION_FORWARD = MuseGlimmerTextAttention.forward
 _MUSE_MLP_FORWARD = _stock_forward(MuseGlimmerTextMLP)
@@ -116,7 +141,7 @@ class _SelectedLogprobs(torch.autograd.Function):
     """Replay native fp32 log-softmax directly into one contiguous bf16 logits gradient."""
 
     @staticmethod
-    def forward(ctx, logits, indices, rows, direct_nll=False):
+    def forward(ctx, logits, indices, rows, direct_nll=False, replay=None):
         ctx.rows = rows
         ctx.direct_nll = direct_nll
         fused = selected_logprobs.has_warmed_logprobs(logits, indices)
@@ -127,18 +152,33 @@ class _SelectedLogprobs(torch.autograd.Function):
             if fused:
                 peaks.append(selected_logprobs.logprob_peaks(x, logps))
             del logps
-        ctx.save_for_backward(logits, indices, torch.cat(peaks) if fused else None)
+        tiles = ()
+        if replay is not None and fused:
+            public, tiles, ctx.cap = replay
+            ctx.public, ctx.version = ref(public), public._version
+            logits = None
+        ctx.save_for_backward(logits, indices, torch.cat(peaks) if fused else None, *tiles)
         return torch.cat(values)
 
     @staticmethod
     def backward(ctx, grad):
-        logits, indices, peaks = ctx.saved_tensors
+        logits, indices, peaks, *tiles = ctx.saved_tensors
+        if tiles:
+            public = ctx.public()
+            if public is not None and public._version != ctx.version:
+                raise RuntimeError("Muse logits were modified in place before loss backward.")
+            if not torch.is_grad_enabled():
+                dx = selected_logprobs.tiled_logprobs_backward(tiles, indices, peaks, grad, ctx.cap)
+                return dx, None, None, None, None
+            # Keep the public edge for Hessians w.r.t. logits. If it expired, the same tanh
+            # outputs still connect the reconstructed logits to the original projection.
+            logits = public.flatten(0, -2) if public is not None else torch.cat(tiles) * ctx.cap
         if not ctx.direct_nll:
             # Gather adds into zero (CUDA atomics can flush subnormals); NLL assigns directly.
             # One class per row preserves native scatter_add_ dispatch without a vocabulary plane.
             grad = torch.zeros_like(grad).scatter_add_(1, torch.zeros_like(indices), grad)
         if peaks is not None and not torch.is_grad_enabled():
-            return selected_logprobs.selected_logprobs_backward(logits, indices, peaks, grad), None, None, None
+            return selected_logprobs.selected_logprobs_backward(logits, indices, peaks, grad), None, None, None, None
         out = torch.empty_like(logits)
         # Only the selected column changes. A higher-order graph needs each upstream tile intact.
         scratch = None if torch.is_grad_enabled() else grad.new_zeros((ctx.rows, logits.size(1)))
@@ -151,7 +191,7 @@ class _SelectedLogprobs(torch.autograd.Function):
             if scratch is not None:
                 upstream.scatter_(1, indices[tile], 0.0)
             del logps, upstream
-        return out, None, None, None
+        return out, None, None, None, None
 
 
 def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
@@ -174,16 +214,60 @@ def _causal_loss(logits, labels, vocab_size, *args, **kwargs):
     shifted = next_token_targets(labels).reshape(-1, 1)
     ignored = shifted == LABEL_IGNORE_INDEX
     rows = min(labels.size(1), logit_chunk_rows(vocab_size))
-    logps = _SelectedLogprobs.apply(logits.view(-1, vocab_size), shifted.masked_fill(ignored, 0), rows, True)
+    logps = _SelectedLogprobs.apply(
+        logits.view(-1, vocab_size), shifted.masked_fill(ignored, 0), rows, True, kwargs.get("_replay")
+    )
     # One class per row keeps the native NLL reduction and its backward scaling, even for an empty mask.
     targets = torch.where(ignored, LABEL_IGNORE_INDEX, 0)
     return nn.functional.nll_loss(logps, targets.flatten(), ignore_index=LABEL_IGNORE_INDEX)
 
 
+def _has_frozen_head(model, labels):
+    head = model.lm_head
+    return (
+        type(head) is nn.Linear
+        and nn.Linear.forward is _LINEAR_FORWARD
+        and "forward" not in vars(head)
+        and head.bias is None
+        and not head._compiled_call_impl
+        and not hasattr(head, "_hf_hook")
+        and not (head._forward_hooks or head._forward_pre_hooks or head._backward_hooks or head._backward_pre_hooks)
+        and type(head.weight) is nn.Parameter
+        and head.out_features == model.config.text_config.vocab_size
+        and head.weight.shape == (head.out_features, head.in_features)
+        and head.weight.is_contiguous()
+        and head.weight.dtype == torch.bfloat16
+        and not head.weight.requires_grad
+        and head.weight.device == labels.device
+    )
+
+
+def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, **kwargs):
+    outputs = model.model(input_ids=input_ids, **kwargs)
+    hidden = slice_logits_to_keep(outputs.last_hidden_state, 0)
+    options = {k: v for k, v in kwargs.items() if k in _TEXT_OPTIONS}
+    if plan.compact:
+        if model.loss_function is not _causal_loss or not _has_frozen_head(model, labels):
+            raise RuntimeError("Muse head or loss changed after budgeting for compact CE; unset HALO_MUSE_REPLAY.")
+        logits, tiles = tiled_softcap.tiled_softcap(model.lm_head(hidden), transform.logit_scale, transform.softcap)
+        options["_replay"] = logits, tiles, transform.softcap
+    else:
+        logits = transform.scale_logits(model.lm_head(hidden))
+    return MuseGlimmerCausalLMOutputWithPast(
+        loss=model.loss_function(logits, labels, model.config.text_config.vocab_size, **options),
+        logits=logits,
+        cache=outputs.cache,
+        hidden_states=outputs.hidden_states,
+        attentions=outputs.attentions,
+        image_outputs=outputs.image_outputs,
+        video_outputs=outputs.video_outputs,
+    )
+
+
 @wraps(MuseGlimmerForConditionalGeneration.forward)
 def _sft_forward(self, *args, **kwargs):
     labels = kwargs.get("labels")
-    head = self.lm_head
+    backbone = self.model
     plan = None
     if (
         self.training
@@ -191,20 +275,22 @@ def _sft_forward(self, *args, **kwargs):
         and not torch.compiler.is_compiling()
         and self.loss_function is _causal_loss
         and len(args) <= 1
-        and "logits_to_keep" not in kwargs
-        and _LOSS_OVERRIDES.isdisjoint(kwargs)
+        and kwargs.keys() <= _TEXT_KWARGS
+        and MuseGlimmerForConditionalGeneration.forward is _MUSE_FORWARD
+        and type(backbone) is MuseGlimmerModel
+        and MuseGlimmerModel.forward is _MUSE_BACKBONE_FORWARD
+        and "forward" not in vars(backbone)
+        and not (
+            backbone._forward_hooks
+            or backbone._forward_pre_hooks
+            or backbone._backward_hooks
+            or backbone._backward_pre_hooks
+        )
+        and not _has_global_hooks()
         and type(labels) is torch.Tensor
         and labels.ndim == 2
         and labels.dtype == torch.long
-        and type(head) is nn.Linear
-        and "forward" not in vars(head)
-        and not head._forward_hooks
-        and not head._forward_pre_hooks
-        and type(head.weight) is nn.Parameter
-        and head.weight.is_contiguous()
-        and head.weight.dtype == torch.bfloat16
-        and not head.weight.requires_grad
-        and head.weight.device == labels.device
+        and _has_frozen_head(self, labels)
         and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
     ):
         plan = _LossPlan(
@@ -212,6 +298,19 @@ def _sft_forward(self, *args, **kwargs):
         )
     token = _loss_plan.set(plan)
     try:
+        if (
+            plan is not None
+            and not args
+            and type(kwargs.get("input_ids")) is torch.Tensor
+            and kwargs.get("inputs_embeds") is None
+            and self.config.return_dict
+            and (kwargs.get("return_dict") is None or kwargs["return_dict"] is True)
+        ):
+            transform = MuseHeadTransform.transform(self.config)
+            if tiled_softcap.warmed_for(
+                labels.device, self.lm_head.out_features, transform.logit_scale, transform.softcap
+            ):
+                return _text_forward(self, plan, transform, **kwargs)
         return MuseGlimmerForConditionalGeneration.forward(self, *args, **kwargs)
     finally:
         _loss_plan.reset(token)
@@ -220,7 +319,10 @@ def _sft_forward(self, *args, **kwargs):
 def _install_compact_loss(model, trainer=None):
     model._checkpoint_trainer = ref(trainer) if trainer is not None else None
     if "forward" not in vars(model) and model.loss_function is ForCausalLMLoss:
-        selected_logprobs.warm_selected_logprobs(model.device, model.model.language_model.config.vocab_size)
+        vocab = model.model.language_model.config.vocab_size
+        selected_logprobs.warm_selected_logprobs(model.device, vocab)
+        transform = MuseHeadTransform.transform(model.config)
+        tiled_softcap.warm_tiled_softcap(model.device, vocab, transform.logit_scale, transform.softcap)
         model.loss_function = _causal_loss
         model.forward = MethodType(_sft_forward, model)
 

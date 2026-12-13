@@ -5,6 +5,7 @@ from functools import partial
 from tempfile import TemporaryDirectory
 from types import MethodType
 from unittest.mock import patch
+from weakref import ref
 
 import pytest
 import torch
@@ -16,7 +17,14 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextAttention, MuseGlimmerTextMLP
 
-from halo.kernels import logprobs, lora_projection, native_dropout, rounded_swiglu, selected_logprobs
+from halo.kernels import (
+    logprobs,
+    lora_projection,
+    native_dropout,
+    rounded_swiglu,
+    selected_logprobs,
+    tiled_softcap,
+)
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
@@ -124,6 +132,63 @@ def _compact_loss(device):
     finally:
         mlp_checkpoint._loss_plan.reset(token)
     assert empty.isnan() and not torch.autograd.grad(empty, logits)[0].any()
+
+
+@patch.object(tiled_softcap, "_ROWS", 16)
+def _tiled_loss(device):
+    vocab, scale, cap = 4096, 0.19611613513818404, 20
+    selected_logprobs.warm_selected_logprobs(device, vocab)
+    tiled_softcap.warm_tiled_softcap(device, vocab, scale, cap)
+    x = torch.randn(2, 19, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(vocab, 128, device=device, dtype=x.dtype)
+    labels = torch.randint(vocab, x.shape[:2], device=device)
+    labels[:, 1:4] = -100
+
+    def forward(tiled, ids):
+        raw = x @ w.T
+        if not tiled:
+            z = (raw * scale / cap).tanh() * cap
+            return z, ForCausalLMLoss(z, ids, vocab)
+        z, tiles = tiled_softcap.tiled_softcap(raw, scale, cap)
+        token = mlp_checkpoint._loss_plan.set(mlp_checkpoint._LossPlan(None, ids, compact=True))
+        try:
+            return z, mlp_checkpoint._causal_loss(z, ids, vocab, _replay=(z, tiles, cap))
+        finally:
+            mlp_checkpoint._loss_plan.reset(token)
+
+    pending = [(forward(True, ids), forward(False, ids)) for ids in (labels, labels.flip(1))]
+    for actual, native in reversed(pending):
+        torch.testing.assert_close(actual, native, rtol=0, atol=0)
+        results = []
+        for logits, loss in (actual, native):
+            logits.register_hook(lambda g: g * 0.5)
+            aux = logits[..., :64].float().square().mean() + logits[..., 8:72].float().mean()
+            results.append([torch.autograd.grad(f, (logits, x), retain_graph=True) for f in (loss, aux, loss + aux)])
+        torch.testing.assert_close(*results, rtol=0, atol=0)
+
+    for keep in (True, False):
+        results = []
+        for tiled in (False, True):
+            z, loss = forward(tiled, labels)
+            inputs = (x, z) if keep else (x,)
+            del z
+            (dx,) = torch.autograd.grad(loss, x, create_graph=True)
+            results.append((dx, torch.autograd.grad(dx.sum(), inputs)))
+        torch.testing.assert_close(*results, rtol=0, atol=0)
+
+    def unpack(t):
+        return t.new_empty(t.numel() + 1)[1:].view_as(t).copy_(t)
+
+    with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack):
+        z, loss = forward(True, labels)
+    public = ref(z)
+    del z
+    assert public() is None, "Loss retained the public logits"
+    with patch.object(
+        selected_logprobs, "tiled_logprobs_backward", wraps=selected_logprobs.tiled_logprobs_backward
+    ) as run:
+        torch.autograd.grad(loss, x)
+        run.assert_called_once()
 
 
 class _ProjectionCalls(TorchDispatchMode):
@@ -518,6 +583,7 @@ def run(ctx):
     torch.manual_seed(47)
     checks = {}
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
+    record_check(checks, "tiled_loss", partial(_tiled_loss, ctx.device))
     record_check(checks, "row_backward", partial(_row_backward, ctx.device))
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
     record_check(checks, "tuned_replay", partial(_tuned_replay, ctx.device))

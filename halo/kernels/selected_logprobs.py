@@ -13,12 +13,14 @@ _warmed = set()
 
 
 @triton.jit
-def _backward(X, Index, Peaks, G, Out, V: tl.constexpr, BLOCK: tl.constexpr):
+def _backward(X, Index, Peaks, G, Out, V: tl.constexpr, BLOCK: tl.constexpr, CAP: tl.constexpr = None):
     tiles: tl.constexpr = (V + BLOCK - 1) // BLOCK
     row = tl.program_id(0) // tiles
     col = tl.program_id(0) % tiles * BLOCK + tl.arange(0, BLOCK)
     offset = row.to(tl.int64) * V + col
     x = tl.load(X + offset, col < V, 0).to(tl.float32)
+    if CAP is not None:
+        x = (x * CAP).to(tl.bfloat16).to(tl.float32)
     maximum = tl.load(Peaks + 2 * row)
     peak_logp = tl.load(Peaks + 2 * row + 1)
     target = tl.load(Index + row).to(tl.int32)
@@ -36,12 +38,13 @@ def _row_input(x, name, shape, dtype, device):
     return aligned_rows(x)
 
 
-def _launch_backward(logits, indices, peaks, grad):
-    out = torch.empty_like(logits)
+def _launch_backward(logits, indices, peaks, grad, out=None, cap=None):
+    if out is None:
+        out = torch.empty_like(logits)
     rows, vocab = logits.shape
     with torch.cuda.device(logits.device):
         _backward[(rows * triton.cdiv(vocab, _BLOCK),)](
-            logits, indices, peaks, grad, out, vocab, _BLOCK, enable_reflect_ftz=False, enable_fp_fusion=True
+            logits, indices, peaks, grad, out, vocab, _BLOCK, cap, enable_reflect_ftz=False, enable_fp_fusion=True
         )
     return out
 
@@ -67,6 +70,27 @@ def selected_logprobs_backward(logits, indices, peaks, grad):
         _row_input(peaks, "peaks", (rows, 2), torch.float32, device),
         _row_input(grad, "grad", (rows, 1), torch.float32, device),
     )
+
+
+def tiled_logprobs_backward(tiles, indices, peaks, grad, cap):
+    """Reconstruct each bf16 logit from saved tanh while writing the public logits gradient."""
+    rows, vocab, device = len(grad), tiles[0].size(1), grad.device
+    indices = _row_input(indices, "indices", (rows, 1), torch.long, device)
+    peaks = _row_input(peaks, "peaks", (rows, 2), torch.float32, device)
+    grad = _row_input(grad, "grad", (rows, 1), torch.float32, device)
+    out = torch.empty((rows, vocab), dtype=torch.bfloat16, device=device)
+    start = 0
+    for t in tiles:
+        end = start + len(t)
+        if start % 8 or end > rows:
+            raise ValueError("Invalid saved softcap tile boundary.")
+        t = _row_input(t, "tanh", (len(t), vocab), torch.bfloat16, device)
+        s = slice(start, end)
+        _launch_backward(t, indices[s], peaks[s], grad[s], out[s], float(cap))
+        start = end
+    if start != rows:
+        raise ValueError("Missing saved softcap rows.")
+    return out
 
 
 def has_warmed_logprobs(logits, indices):

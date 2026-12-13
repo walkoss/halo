@@ -575,6 +575,55 @@ def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
     assert not known()
 
 
+def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch):
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
+    model.lm_head.requires_grad_(False)
+    ids = torch.arange(8).view(1, -1)
+    options = {"input_ids": ids, "labels": ids, "use_cache": False, "output_hidden_states": True}
+    native = model(**options)
+    mlp_checkpoint._install_compact_loss(model)
+    monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "warmed_for", lambda *_: True)
+    calls = []
+    offsets = torch.tensor([0, 8], dtype=torch.int32)
+    metadata = {"cu_seq_lens_q": offsets, "cu_seq_lens_k": offsets, "max_length_q": 8, "max_length_k": 8}
+    decoder = model.model.language_model
+    forward = decoder.forward
+    custom = object()
+
+    def capture(*args, **kwargs):
+        for name, value in metadata.items():
+            assert kwargs.pop(name) is value
+        if "custom_flag" in kwargs:
+            assert kwargs.pop("custom_flag") is custom and mlp_checkpoint._loss_plan.get() is None
+            kwargs["output_hidden_states"] = False
+        return forward(*args, **kwargs)
+
+    def cap(raw, scale, limit):
+        calls.append(True)
+        return (raw * scale / limit).tanh() * limit, ()
+
+    def authorize(*_):
+        plan = mlp_checkpoint._loss_plan.get()
+        if plan is not None:
+            plan.compact = True
+
+    monkeypatch.setattr(decoder, "forward", capture)
+    monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "tiled_softcap", cap)
+    with model.model.language_model.register_forward_pre_hook(authorize):
+        actual = model(**options, **metadata)
+        torch.testing.assert_close(actual.to_tuple(), native.to_tuple(), rtol=0, atol=0)
+        other = model(**options, **metadata, custom_flag=custom)
+        assert other.hidden_states is None
+        torch.testing.assert_close(other.logits, native.logits, rtol=0, atol=0)
+        with model.lm_head.register_forward_hook(lambda *_: None):
+            model(**options, **metadata)
+        bias = nn.Parameter(torch.zeros_like(model.lm_head.weight[:, 0]))
+        model.lm_head.bias = bias
+        model(**options, **metadata).loss.backward()
+        assert bias.grad is not None
+    assert calls == [True]
+
+
 def test_compact_loss_leaves_muse_logits_and_custom_loss_untouched():
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
     model.lm_head.requires_grad_(False)
