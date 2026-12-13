@@ -20,7 +20,7 @@ from scripts.training import sft
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 
-def test_graph_surface_checks_aliases_and_named_tensor_slots(monkeypatch):
+def _graph_model():
     model = nn.Module()
     model.config = SimpleNamespace(
         _attn_implementation="flash_attention_4", layer_types=[], layer_rope_theta=[], num_hidden_layers=3
@@ -32,6 +32,38 @@ def test_graph_surface_checks_aliases_and_named_tensor_slots(monkeypatch):
     model.rotary_emb.rope_type = "default"
     model.rotary_emb.register_buffer("freq", torch.ones(4))
     a.mlp = nn.Linear(4, 4)
+    return model, a, b
+
+
+def test_graph_train_respects_live_modes_topology_and_custom_methods(monkeypatch):
+    model, a, b = _graph_model()
+    surface = decoder_graph._Surface(model)
+    surface.install_training_mode()
+    assert surface._is_training() and model.layers.train() is model.layers
+    a.mlp.eval()
+    model.train()
+    assert a.mlp.training
+    model.eval()
+    assert not any(m.training for m in model.modules())
+    model.train()
+    with pytest.raises(ValueError, match="boolean"):
+        model.layers.train(1)
+    calls = []
+    with monkeypatch.context() as patch:
+        patch.setitem(vars(b), "train", calls.append)
+        model.train()
+    assert calls == [True]
+    with monkeypatch.context() as patch:
+        patch.setattr(nn.Linear, "train", lambda self, mode: calls.append(self))
+        model.train()
+    assert calls[1:] == [a, b]
+    model.layers[2] = nn.Dropout().eval()
+    model.train()
+    assert model.layers[2].training
+
+
+def test_graph_surface_checks_aliases_and_named_tensor_slots(monkeypatch):
+    model, a, b = _graph_model()
     original = partial(checkpoint, use_reentrant=False)
     a._gradient_checkpointing_func = mlp_checkpoint._activation_checkpoint(a, original)
     surface = decoder_graph._Surface(model)

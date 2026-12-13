@@ -49,6 +49,7 @@ def run(ctx):
     assert torch.equal(rng, torch.cuda.get_rng_state())
     graph = decoder.forward.__self__
     assert isinstance(graph, DecoderGraph)
+    assert graph.surface._is_training() and model.train() is model
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     bounds = torch.tensor([0, 64], device=ctx.device, dtype=torch.int32)
     opts = {

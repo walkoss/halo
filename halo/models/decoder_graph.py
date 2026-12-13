@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack
 from functools import partial, wraps
+from inspect import getattr_static
+from types import MethodType
 from weakref import ref
 
 import torch
@@ -11,6 +13,10 @@ from torch.utils.checkpoint import checkpoint
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextModel
 
+_TRAIN_METHODS = tuple(
+    (key, getattr_static(nn.Module, key))
+    for key in ("train", "children", "named_children", "__setattr__", "__getattribute__", "__hash__", "__eq__")
+)
 _ABSENT = object()
 _SETTINGS = (
     "eps",
@@ -96,27 +102,70 @@ class _Surface:
         self.forward = type(model).forward
         self.config = _config(model)
         self.pre_hooks = tuple(model._forward_pre_hooks.items())
-        modules = tuple(m for root in self.roots for m in root.modules())
+        layers, rotary, norm = self.roots
+        tree = tuple(layers.modules())
+        modules = (*tree, *rotary.modules(), *norm.modules())
         self.modules = tuple(
             (
-                m,
-                type(m),
+                (m, type(m), tuple(m._modules.items())),
                 type(m).forward,
                 vars(m).get("forward", _ABSENT),
                 vars(m).get("_checkpoint_mlp_forward", _ABSENT),
-                tuple(m._modules.items()),
                 tuple(m._parameters.items()),
                 tuple(m._buffers.items()),
                 _settings(m),
             )
             for m in modules
         )
+        self.tree = tuple(row[0] for row in self.modules[: len(tree)])
         self.adapters = tuple((m, m.scaling.get("default")) for m in modules if isinstance(m, Linear))
         self.dropouts = tuple((m, m.p, m.inplace) for m in modules if isinstance(m, nn.Dropout))
         self.tensors = tuple(
             t for m in modules for t in (*m._parameters.values(), *m._buffers.values()) if t is not None
         )
         self.layouts = tuple(map(_layout, self.tensors))
+
+    def install_training_mode(self):
+        """Skip idempotent stock train calls only on the captured layer list."""
+        root = self.roots[0]
+        if type(root) is not nn.ModuleList or "train" in vars(root) or type(root).train is not nn.Module.train:
+            return
+        tree = self.tree
+        # A custom modules() can omit children, but train() still visits them.
+        ids = {id(m) for m, _, _ in tree}
+        if id(root) not in ids or any(id(c) not in ids for _, _, edges in tree for _, c in edges if c is not None):
+            return
+        self.classes = tuple(dict.fromkeys(cls for _, cls, _ in tree))
+        owner = ref(self)
+
+        @wraps(nn.Module.train)
+        def train(layers, mode=True):
+            surface = owner()
+            if mode is True and surface is not None and layers is surface.roots[0] and surface._is_training():
+                return layers
+            return type(layers).train(layers, mode)
+
+        root.train = MethodType(train, root)
+
+    def _is_training(self):
+        for cls in self.classes:
+            if any(getattr_static(cls, key, None) is not stock for key, stock in _TRAIN_METHODS):
+                return False
+            if any("training" in vars(base) or "_modules" in vars(base) for base in cls.__mro__):
+                return False
+        for m, cls, children in self.tree:
+            state = vars(m)
+            if (
+                type(m) is not cls
+                or state.get("training") is not True
+                or ("train" in state and m is not self.roots[0])
+                or "children" in state
+                or "named_children" in state
+                or type(state.get("_modules")) is not dict
+                or not _same_entries(state["_modules"], children)
+            ):
+                return False
+        return True
 
     def unchanged(self, model):
         layers, rotary, norm = self.roots
@@ -132,7 +181,7 @@ class _Surface:
             or rotary.rope_type != "default"
         ):
             return False
-        for m, cls, native, forward, mlp, children, params, buffers, settings in self.modules:
+        for (m, cls, children), native, forward, mlp, params, buffers, settings in self.modules:
             if (
                 type(m) is not cls
                 or cls.forward is not native
@@ -321,4 +370,5 @@ def capture_decoder(model, length, activate, hooks):
         # Pin the MLP forward here and check the live checkpoint policy in _matches.
         graph = DecoderGraph(model, length, hooks, _Surface(model))
     model.forward = graph.forward
+    graph.surface.install_training_mode()
     return graph
