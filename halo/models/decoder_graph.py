@@ -99,7 +99,7 @@ class _Surface:
     def __init__(self, model):
         # The composite calls embeddings eagerly, including PEFT's input-gradient hook.
         self.roots = model.layers, model.rotary_emb, model.norm
-        self.forward = type(model).forward
+        self.native_forward = type(model).forward
         self.config = _config(model)
         self.pre_hooks = tuple(model._forward_pre_hooks.items())
         layers, rotary, norm = self.roots
@@ -173,7 +173,7 @@ class _Surface:
             model.layers is not layers
             or model.rotary_emb is not rotary
             or model.norm is not norm
-            or type(model).forward is not self.forward
+            or type(model).forward is not self.native_forward
             or not _same_entries(model._forward_pre_hooks, self.pre_hooks)
             or model._compiled_call_impl
             or hasattr(model, "_hf_hook")
