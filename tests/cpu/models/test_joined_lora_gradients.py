@@ -14,6 +14,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextAttention, MuseGlimmerTextMLP
 
 from halo.kernels import lora_projection as kernels
+from halo.kernels import rounded_swiglu
 from halo.models import lora_projection, mlp_checkpoint
 
 _CHECKPOINT = partial(checkpoint, use_reentrant=False)
@@ -81,8 +82,13 @@ def _pack(grid, mask, packed, words):
 
 
 def _masked_scale(grid, x, packed, out, scale, up):
-    assert up is None
+    x = x if up is None else nn.functional.silu(x) * up
     out.copy_(x.float() * _unpack(packed, x) * scale)
+
+
+def _swiglu(grid, gate, up, dy, out, dup, block):
+    assert dy is None and dup is None and grid == (gate.numel() // block,)
+    out.copy_(nn.functional.silu(gate) * up)
 
 
 @pytest.fixture
@@ -107,6 +113,10 @@ def joined(monkeypatch, native_dropout):
     monkeypatch.setattr(kernels, "_join", _Kernel(join))
     for kernel in (_project, _pack, _masked_scale):
         monkeypatch.setattr(kernels, kernel.__name__, _Kernel(kernel))
+    # Take the MLP's CUDA activation. Its backward falls back to the same ATen ops off CUDA.
+    monkeypatch.setattr(rounded_swiglu, "_swiglu", _Kernel(_swiglu))
+    for module in (mlp_checkpoint, kernels):
+        monkeypatch.setattr(module, "supports_rounded_swiglu", lambda gate, up: True)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(
         lora_projection, "_is_dense_bf16", lambda t: t.dtype == torch.bfloat16 and t.is_contiguous() and not t.is_neg()
@@ -181,7 +191,7 @@ def test_autograd_adds_shared_input_gradients_from_last_reader_to_first(native_d
 @pytest.mark.parametrize("draw", ["fused", "native"])
 @pytest.mark.parametrize("plan", ["activation", "rebuilt", "cached"])
 @pytest.mark.parametrize("kind", ["attention", "mlp"])
-def test_joined_gradients_match_native_bits_and_higher_orders(request, joined, kind, plan, draw):
+def test_joined_gradients_match_native_bits_and_higher_orders(request, monkeypatch, joined, kind, plan, draw):
     packs = request.getfixturevalue("fused") if draw == "fused" else None
     block, names = _block(kind)
     x = torch.randn(2, 32, 128, dtype=torch.bfloat16, requires_grad=True)
@@ -198,9 +208,9 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, joined, k
         again = torch.autograd.grad(loss, params, retain_graph=True)
         higher = torch.autograd.grad(loss, params, create_graph=True)
         second = torch.autograd.grad(sum(g.square().sum() for g in higher), params)
-        return _bits((out, *first, *again, *higher, *second)), state
+        return _bits((out, *first, *again, *higher)), _bits(second), state
 
-    expected, state = evaluate(_CHECKPOINT)
+    expected, curvature, state = evaluate(_CHECKPOINT)
     _install(block)
     mlp = block if kind == "mlp" else nn.Module()
     if plan == "cached":
@@ -211,10 +221,9 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, joined, k
     else:
         shared = tuple(getattr(block, name) for name in names) if plan == "rebuilt" else ()
         run = mlp_checkpoint._selective_checkpoint(_CHECKPOINT, [], activation=mlp, shared=shared)
-    actual, final = evaluate(run)
+    actual, second, final = evaluate(run)
     assert torch.equal(state, final)
-    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
-        assert torch.equal(got, want), i
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     # Only the two first-order backwards join. The differentiable ones keep every native node.
     assert joined == [(kind == "attention", len(names))] * 2
     if packs is not None:
@@ -223,6 +232,15 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, joined, k
         assert packs[:first] == [plan != "cached"] * first and all(packs[first:])
         assert len(packs) > first or plan != "cached"
     assert not lora_projection.ProjectionScope.joined.get()
+    # The same replay without the join gives every order the same bits.
+    monkeypatch.setattr(mlp_checkpoint, "_single_readers", lambda *layers: ())
+    separate, separate_second, final = evaluate(run)
+    assert len(joined) == 2 and torch.equal(state, final)
+    torch.testing.assert_close((actual, second), (separate, separate_second), rtol=0, atol=0)
+    if kind == "attention":
+        # RoundedSwiGLU already rounds the MLP's second derivative differently from stock: it applies SiLU's
+        # derivative to each gradient path and then adds, where stock adds the paths first.
+        torch.testing.assert_close(second, curvature, rtol=0, atol=0)
 
 
 def test_hooks_custom_bases_and_partial_tiles_keep_native_edges(joined):

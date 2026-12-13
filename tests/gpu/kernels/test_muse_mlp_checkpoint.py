@@ -291,7 +291,7 @@ def _join_kernel(device):
 
 
 def _joined_inputs(device, kind, plan, fused):
-    """Shared Q/K/V/gate and gate/up inputs at release widths, against stock PEFT under the same checkpoint."""
+    """Shared Q/K/V/gate and gate/up inputs at release widths, against stock PEFT and the same replay without a join."""
     cfg = deepcopy(tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).config.text_config)
     cfg.hidden_size, cfg.intermediate_size = 6656, 19968
     cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim = 32, 2, 128
@@ -319,10 +319,11 @@ def _joined_inputs(device, kind, plan, fused):
         grads = [g for _ in range(2) for g in torch.autograd.grad(loss, params, retain_graph=True)]
         higher = torch.autograd.grad(loss, params, create_graph=True)
         second = torch.autograd.grad(sum(g.square().sum() for g in higher), params)
-        return [t.view(torch.int16) for t in (out, *grads, *higher, *second)], state
+        bits = [t.view(torch.int16) for t in (out, *grads, *higher)]
+        return bits, state, [t.view(torch.int16) for t in second]
 
     original = partial(mlp_checkpoint.checkpoint, use_reentrant=False)
-    expected = evaluate(original)
+    *expected, curvature = evaluate(original)
     install_lora_projection(block)
     block.forward = MethodType(mlp_checkpoint._attention_forward if attention else mlp_checkpoint._mlp_forward, block)
     mlp = torch.nn.Module() if attention else block
@@ -340,7 +341,8 @@ def _joined_inputs(device, kind, plan, fused):
         patch.object(lora_projection, "_pack_mask", wraps=lora_projection._pack_mask) as pack,
         patch.object(lora_projection._join, "run", wraps=lora_projection._join.run) as kernel,
     ):
-        torch.testing.assert_close(evaluate(run), expected, rtol=0, atol=0)
+        *actual, second = evaluate(run)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         # Both first-order backwards join. The differentiable ones keep every native node.
         assert kernel.call_count == 2
         first = len(names) + 1
@@ -351,6 +353,15 @@ def _joined_inputs(device, kind, plan, fused):
             assert not pack.called
         else:
             assert pack.called and not draw.called
+        # The same replay without the join gives every order the same bits.
+        with patch.object(mlp_checkpoint, "_single_readers", return_value=()):
+            separate = evaluate(run)
+        assert kernel.call_count == 2
+        torch.testing.assert_close((*actual, second), separate, rtol=0, atol=0)
+    if attention:
+        # RoundedSwiGLU already rounds the MLP's second derivative differently from stock: it applies SiLU's
+        # derivative to each gradient path and then adds, where stock adds the paths first.
+        torch.testing.assert_close(second, curvature, rtol=0, atol=0)
 
 
 def _activation(device):
