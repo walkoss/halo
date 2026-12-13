@@ -243,6 +243,39 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, monkeypat
         torch.testing.assert_close(second, curvature, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("kind", ["attention", "mlp"])
+def test_join_replays_projections_dropped_before_loss_backward(monkeypatch, joined, fused, kind):
+    block, names = _block(kind)
+    x = torch.randn(2, 32, 128, dtype=torch.bfloat16, requires_grad=True)
+    params = (x, *(p for p in block.parameters() if p.requires_grad))
+    rng = torch.get_rng_state()
+    out = _CHECKPOINT(_run, block, x)
+    expected = _bits((out, *torch.autograd.grad(out.square().sum(), params)))
+    _install(block)
+    bases = [getattr(block, name).base_layer for name in names]
+    for base in bases:
+        base.forward = MethodType(mlp_checkpoint._linear, base)
+    mlp = block if kind == "mlp" else nn.Module()
+    run = mlp_checkpoint._selective_checkpoint(_CHECKPOINT, bases, replay_mlp=mlp)
+    plan = mlp_checkpoint._LossPlan(None, None)
+    token = mlp_checkpoint._loss_plan.set(plan)
+    torch.set_rng_state(rng)
+    try:
+        out = run(_run, block, x)
+    finally:
+        mlp_checkpoint._loss_plan.reset(token)
+    (queues,) = plan.caches
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 0))
+    for name in ("memory_reserved", "memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda device: 0)
+    # One byte short drops only the last projection. The others still replay their tuned output.
+    mlp_checkpoint._release_caches(plan.caches, x.device, 1)
+    assert [queues[base][0] is None for base in bases] == [False] * (len(bases) - 1) + [True]
+    actual = _bits((out, *torch.autograd.grad(out.square().sum(), params)))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert joined == [(kind == "attention", len(names))]
+
+
 def test_hooks_custom_bases_and_partial_tiles_keep_native_edges(joined):
     block, _ = _block("attention")
     _install(block)
