@@ -31,16 +31,15 @@ _SETTINGS = (
 
 class _Replay(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, graph, x, *weights):
+    def forward(ctx, graph, x, *_weights):
         graph.pending = ref(ctx)
         ctx.graph = graph
         ctx.versions = tuple(t._version for t in graph.tensors)
         ctx.input_version = x._version
-        ctx.input = x.detach().requires_grad_()
-        # Isolate the public callable's static gradients from the outer AccumulateGrad nodes.
-        with torch.enable_grad():
-            ctx.output = graph.call(ctx.input, *weights)
-        return ctx.output.detach().clone()
+        ctx.input = x.detach()
+        graph.input.copy_(ctx.input)
+        graph.forward_graph.replay()
+        return graph.output.clone()
 
     @staticmethod
     def backward(ctx, dy):
@@ -53,9 +52,10 @@ class _Replay(torch.autograd.Function):
             or ctx.versions != tuple(t._version for t in graph.tensors)
         ):
             raise RuntimeError("Decoder changed before graph backward; finish backward before modifying the model.")
-        grads = torch.autograd.grad(ctx.output, (ctx.input, *graph.weights), dy)
-        owned = tuple(g.clone() for g in grads)
-        graph.pending = ctx.input = ctx.output = None
+        graph.grad_output.copy_(dy)
+        graph.backward_graph.replay()
+        owned = tuple(g.clone() for g in graph.grads)
+        graph.pending = ctx.input = None
         return (None, *owned)
 
 
@@ -248,12 +248,29 @@ class DecoderGraph:
         }
         sample = torch.zeros(self.shape, device=model.device, dtype=torch.bfloat16, requires_grad=True)
 
-        # Parameters are explicit autograd inputs, not copies. The native forward reads those same objects.
-        def run(x, *_weights):
-            return model.forward(inputs_embeds=x, **self.options).last_hidden_state
-
+        self.input = sample.detach()
+        self.grad_output = torch.zeros_like(sample)
+        inputs = (sample, *self.weights)
         with torch.cuda.device(model.device), torch.random.fork_rng(devices=[model.device.index]), torch.enable_grad():
-            self.call = torch.cuda.make_graphed_callables(run, (sample, *self.weights), num_warmup_iters=2)
+            self.forward_graph = torch.cuda.CUDAGraph()
+            self.backward_graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(self.stream)
+            # Build every setup-time autograd edge on one stream. Do not pin its leaf
+            # accumulators through a saved output when training resumes on self.stream.
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    output = model.forward(inputs_embeds=sample, **self.options).last_hidden_state
+                    torch.autograd.grad(output, inputs, self.grad_output)
+                    del output
+            with torch.cuda.graph(self.forward_graph, stream=stream):
+                output = model.forward(inputs_embeds=sample, **self.options).last_hidden_state
+            with torch.cuda.graph(self.backward_graph, pool=self.forward_graph.pool(), stream=stream):
+                grads = torch.autograd.grad(output, inputs, self.grad_output)
+            self.output = output.detach()
+            self.grads = tuple(g.detach() for g in grads)
+            del output, grads
+            self.stream.wait_stream(stream)
 
     def unchanged(self):
         model = self.model()

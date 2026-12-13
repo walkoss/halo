@@ -1,5 +1,6 @@
 """Whole-decoder replay, native dropout and gradient ownership across consecutive updates."""
 
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +17,12 @@ from tests.common.tiny_models import TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="muse_decoder_graph")
 def run(ctx):
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="The AccumulateGrad node's stream does not match")
+        return _check(ctx)
+
+
+def _check(ctx):
     torch.manual_seed(71)
     tiny = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY)
     cfg = tiny.config.text_config
@@ -49,6 +56,10 @@ def run(ctx):
     assert torch.equal(rng, torch.cuda.get_rng_state())
     graph = decoder.forward.__self__
     assert isinstance(graph, DecoderGraph)
+    assert all(
+        not t.requires_grad and t.grad_fn is None for t in (graph.input, graph.output, graph.grad_output, *graph.grads)
+    )
+    assert all(p.grad is None for p in graph.weights)
     assert graph.surface._is_training() and model.train() is model
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     bounds = torch.tensor([0, 64], device=ctx.device, dtype=torch.int32)
@@ -75,7 +86,10 @@ def run(ctx):
         after = torch.cuda.get_rng_state()
         torch.cuda.set_rng_state(rng)
         actual = forward()
-        grads = torch.autograd.grad(actual.loss, params)
+        actual.loss.backward()
+        grads = tuple(p.grad for p in params)
+        for p in params:
+            p.grad = None
         assert graph.replays == i + 1 and torch.equal(after, torch.cuda.get_rng_state())
         torch.testing.assert_close((actual.logits, grads), (reference.logits, expected), rtol=0, atol=0)
         saved.extend((g, g.clone()) for g in grads)
