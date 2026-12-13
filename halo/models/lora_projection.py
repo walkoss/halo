@@ -1,5 +1,6 @@
 """Instance-local PEFT output fusion for single-device LoRA training."""
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MethodType
 from typing import NamedTuple
@@ -10,12 +11,14 @@ from torch import nn
 from torch.nn.modules import module
 
 from halo.kernels.lora_projection import (
+    DropoutProjection,
     LoraProjection,
     lora_dropout,
+    share_input,
     shared_dropout_projection,
     warm_packed_dropout,
 )
-from halo.kernels.native_dropout import supports_fused_dropout, warm_fused_dropout
+from halo.kernels.native_dropout import warm_fused_dropout
 
 _LINEAR_FORWARD, _DROPOUT_FORWARD = nn.Linear.forward, nn.Dropout.forward
 
@@ -26,6 +29,7 @@ class ProjectionScope:
     replay = ContextVar("projection_pass", default=None)
     shared = ContextVar("shared_inputs", default=())
     down = ContextVar("down_input", default=None)
+    joined = ContextVar("joined_inputs", default=None)
 
 
 class CachedProjection(NamedTuple):
@@ -87,24 +91,95 @@ def _supports_projection(b):
     )
 
 
-def _forward(self, x, *args, **kwargs):
-    adapters = self.active_adapters
+def _adapter(layer):
+    adapters = layer.active_adapters
     if (
-        not self.training
-        or args
-        or kwargs
-        or self.disable_adapters
-        or self.merged
+        not layer.training
+        or layer.disable_adapters
+        or layer.merged
         or len(adapters) != 1
-        or adapters[0] not in self.lora_A
-        or adapters[0] in self.lora_variant
+        or adapters[0] not in layer.lora_A
+        or adapters[0] in layer.lora_variant
     ):
-        return Linear.forward(self, x, *args, **kwargs)
+        return None
     name = adapters[0]
-    a, b, scale = self.lora_A[name], self.lora_B[name], self.scaling[name]
+    a, b, scale = layer.lora_A[name], layer.lora_B[name], layer.scaling[name]
     if not _supports_projection(b) or type(scale) is not float:
-        return Linear.forward(self, x)
-    dropout = self.lora_dropout[name]
+        return None
+    return a, b, layer.lora_dropout[name], scale
+
+
+def _supports_dropout(layer, x, a, b, dropout, scale):
+    return (
+        _is_dense_bf16(x)
+        and x.ndim == 3
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and type(dropout) is nn.Dropout
+        and dropout.training
+        and type(dropout.p) is float
+        and 0 < dropout.p < 1
+        and _adapter_stamp(layer, a, b, dropout, scale) is not None
+        and a.weight.shape == (64, x.size(-1))
+        and 0 < x.numel() < 2**31
+        and x.numel() % 1024 == 0
+        and nn.Linear.forward is _LINEAR_FORWARD
+        and nn.Dropout.forward is _DROPOUT_FORWARD
+        and a._compiled_call_impl is None
+        and dropout._compiled_call_impl is None
+        and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+    )
+
+
+def _join_readers(x, layers):
+    if not layers or x.size(-1) % 128 or x.shape[:-1].numel() % 64:
+        return None
+    adapters = []
+    for layer in layers:
+        if type(layer) is not Linear or getattr(layer.forward, "__func__", None) is not _forward:
+            return None
+        adapter = _adapter(layer)
+        if adapter is None or layer.base_layer.weight.requires_grad or not _supports_dropout(layer, x, *adapter):
+            return None
+        adapters.append((adapter[0].weight, adapter[2].p))
+    shared = ProjectionScope.shared.get()
+    head, edges = share_input(x, adapters, rebuild=all(layer in shared for layer in layers))
+    return head, {layer: (head, *edge) for layer, edge in zip(layers, edges, strict=True)}
+
+
+@contextmanager
+def joined_input(x, layers):
+    """Yield x for a forward that calls ``layers`` in this order before anything else reads it.
+
+    Eligible adapters get separate gradient edges, so one kernel adds their gradients.
+    Otherwise x is yielded unchanged and autograd accumulates as usual.
+    """
+    joined = _join_readers(x, layers)
+    if joined is None:
+        yield x
+        return
+    head, edges = joined
+    token = ProjectionScope.joined.set(edges)
+    try:
+        yield head
+    finally:
+        ProjectionScope.joined.reset(token)
+    if edges:
+        raise RuntimeError("A joined LoRA projection did not read its shared input")
+
+
+def _forward(self, x, *args, **kwargs):
+    adapter = None if args or kwargs else _adapter(self)
+    if adapter is None:
+        return Linear.forward(self, x, *args, **kwargs)
+    a, b, dropout, scale = adapter
+    edges = ProjectionScope.joined.get()
+    joined = edges.pop(self, None) if edges else None
+    if joined is not None:
+        head, base_input, *joined = joined
+        if x is not head:
+            raise RuntimeError("LoRA input changed after its gradient edges were joined")
+        x = base_input
     state = ProjectionScope.replay.get()
     queue = state[0].get(self.base_layer) if state else None
     entry = queue[0] if queue and state[1] else None
@@ -118,32 +193,14 @@ def _forward(self, x, *args, **kwargs):
     inputs = self._cast_input_dtype(x, a.weight.dtype)
     down = ProjectionScope.down.get()
     remat = down is not None and down[0] is self and down[1] is x and x._version == 0
-    stock_dropout = (
-        inputs is x
-        and _is_dense_bf16(x)
-        and x.ndim == 3
-        and x.requires_grad
-        and torch.is_grad_enabled()
-        and type(dropout) is nn.Dropout
-        and dropout.training
-        and type(dropout.p) is float
-        and 0 < dropout.p < 1
-        and _adapter_stamp(self, a, b, dropout, scale) is not None
-        and a.weight.shape == (64, x.size(-1))
-        and 0 < x.numel() < 2**31
-        and x.numel() % 1024 == 0
-        and nn.Linear.forward is _LINEAR_FORWARD
-        and nn.Dropout.forward is _DROPOUT_FORWARD
-        and a._compiled_call_impl is None
-        and dropout._compiled_call_impl is None
-        and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
-    )
-    if stock_dropout and state is None and (remat or self in ProjectionScope.shared.get()):
-        hidden = shared_dropout_projection(x, a.weight, dropout.p, *(down[2:] if remat else ()))
-    elif stock_dropout and supports_fused_dropout(x, dropout.p):
-        hidden = a(lora_dropout(x, dropout.p))
-    else:
+    if joined is not None:
+        hidden = DropoutProjection.apply(*joined)
+    elif inputs is not x or not _supports_dropout(self, x, a, b, dropout, scale):
         hidden = a(dropout(inputs))
+    elif state is None and (remat or self in ProjectionScope.shared.get()):
+        hidden = shared_dropout_projection(x, a.weight, dropout.p, *(down[2:] if remat else ()))
+    else:
+        hidden = a(lora_dropout(x, dropout.p))
     if (
         not (module._global_forward_hooks or module._global_forward_pre_hooks)
         and not (module._global_backward_hooks or module._global_backward_pre_hooks)

@@ -14,8 +14,9 @@ from peft.tuners.lora.layer import Linear
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers.loss.loss_utils import ForCausalLMLoss
+from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextAttention, MuseGlimmerTextMLP
 
-from halo.kernels import logprobs, lora_projection, rounded_swiglu, selected_logprobs
+from halo.kernels import logprobs, lora_projection, native_dropout, rounded_swiglu, selected_logprobs
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
@@ -259,6 +260,99 @@ def _rounded_gate(device):
             torch.autograd.grad(out, (gate, up), dy)
 
 
+def _join_kernel(device):
+    """One kernel against the native GEMM, dropout backward and one bf16 addition per gradient, at release width."""
+    shape = (2, 256, 6656)
+
+    def draw(*size, scale=1.0):
+        return torch.randn(size, device=device, dtype=torch.bfloat16).mul_(scale)
+
+    for p in (0.05, 0.011582952964919402, 0.37):
+        scale = 1 / (1 - p)
+        for count in (2, 3):
+            # Ordinary gradients, mixed magnitudes, subnormal results and exact cancellation.
+            for case, size in (("plain", 1e-3), ("mixed", 1e-3), ("tiny", 1e-20), ("cancel", 1e-3)):
+                total = head = draw(*shape, scale=size * size) if count == 3 else None
+                adapters = []
+                for _ in range(count):
+                    rank, weight = draw(*shape[:-1], 64, scale=size), draw(64, shape[-1], scale=size)
+                    if case == "mixed":
+                        rank[..., ::3] *= 2**-12
+                        rank[..., 1::3] *= 16
+                    mask = torch.empty(shape, device=device, dtype=torch.bool).bernoulli_(1 - p)
+                    dx = (rank.view(-1, 64) @ weight).view(shape)
+                    dx = torch.ops.aten.native_dropout_backward(dx, mask, scale)
+                    total = dx if total is None else total + dx
+                    base = -total if case == "cancel" else draw(*shape, scale=size * size)
+                    total = total + base
+                    adapters.append((rank, weight, lora_projection._pack_mask(mask), base, scale))
+                actual = lora_projection._join_gradients(head, adapters)
+                assert torch.equal(actual.view(torch.int16), total.view(torch.int16)), (p, count, case)
+
+
+def _joined_inputs(device, kind, plan, fused):
+    """Shared Q/K/V/gate and gate/up inputs at release widths, against stock PEFT under the same checkpoint."""
+    cfg = deepcopy(tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).config.text_config)
+    cfg.hidden_size, cfg.intermediate_size = 6656, 19968
+    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim = 32, 2, 128
+    cfg._attn_implementation = "eager"  # FlashAttention has no second derivative.
+    attention = kind == "attention"
+    block = MuseGlimmerTextAttention(cfg, layer_idx=0) if attention else MuseGlimmerTextMLP(cfg)
+    block.to(device, torch.bfloat16).requires_grad_(False).train()
+    names = ("q_proj", "k_proj", "v_proj") if attention else ("gate_proj", "up_proj")
+    config = LoraConfig(r=64, lora_alpha=64, lora_dropout=0.05, init_lora_weights=False)
+    for name in (*names, "o_proj" if attention else "down_proj"):
+        adapter = Linear(getattr(block, name), "default", config, r=64, lora_alpha=64)
+        setattr(block, name, adapter.to(device, torch.bfloat16).train())
+    x = torch.randn(2, 64, cfg.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
+    params = (x, *(p for p in block.parameters() if p.requires_grad))
+    rng = torch.cuda.get_rng_state(device)
+
+    def forward(x):
+        return block(x, position_embeddings=None, attention_mask=None)[0] if attention else block(x)
+
+    def evaluate(run):
+        torch.cuda.set_rng_state(rng, device)
+        out = run(forward, x)
+        state = torch.cuda.get_rng_state(device)
+        loss = out.square().sum()
+        grads = [g for _ in range(2) for g in torch.autograd.grad(loss, params, retain_graph=True)]
+        higher = torch.autograd.grad(loss, params, create_graph=True)
+        second = torch.autograd.grad(sum(g.square().sum() for g in higher), params)
+        return [t.view(torch.int16) for t in (out, *grads, *higher, *second)], state
+
+    original = partial(mlp_checkpoint.checkpoint, use_reentrant=False)
+    expected = evaluate(original)
+    install_lora_projection(block)
+    block.forward = MethodType(mlp_checkpoint._attention_forward if attention else mlp_checkpoint._mlp_forward, block)
+    mlp = torch.nn.Module() if attention else block
+    if plan == "cached":
+        bases = [getattr(block, name).base_layer for name in names]
+        for base in bases:
+            base.forward = MethodType(mlp_checkpoint._linear, base)
+        run = mlp_checkpoint._selective_checkpoint(original, bases, replay_mlp=mlp)
+    else:
+        shared = tuple(getattr(block, name) for name in names) if plan == "rebuilt" else ()
+        run = mlp_checkpoint._selective_checkpoint(original, [], activation=mlp, shared=shared)
+    with (
+        patch.object(native_dropout, "_verified", native_dropout._verified if fused else set()),
+        patch.object(lora_projection, "fused_dropout", wraps=native_dropout.fused_dropout) as draw,
+        patch.object(lora_projection, "_pack_mask", wraps=lora_projection._pack_mask) as pack,
+        patch.object(lora_projection._join, "run", wraps=lora_projection._join.run) as kernel,
+    ):
+        torch.testing.assert_close(evaluate(run), expected, rtol=0, atol=0)
+        # Both first-order backwards join. The differentiable ones keep every native node.
+        assert kernel.call_count == 2
+        first = len(names) + 1
+        if fused:
+            # Only a checkpoint's first pass draws without a mask.
+            packs = [call.kwargs["pack"] for call in draw.call_args_list]
+            assert packs[:first] == [plan != "cached"] * first and all(packs[first:])
+            assert not pack.called
+        else:
+            assert pack.called and not draw.called
+
+
 def _activation(device):
     base = tiny_family_model(TINY_MUSE_GLIMMER_FAMILY).to(device, torch.bfloat16)
     targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
@@ -415,6 +509,11 @@ def run(ctx):
     record_check(checks, "peft_replay", partial(_replay, ctx.device))
     record_check(checks, "tuned_replay", partial(_tuned_replay, ctx.device))
     record_check(checks, "rounded_gate", partial(_rounded_gate, ctx.device))
+    record_check(checks, "join_kernel", partial(_join_kernel, ctx.device))
+    for kind in ("attention", "mlp"):
+        for plan, fused in (("activation", True), ("rebuilt", True), ("cached", True), ("cached", False)):
+            name = f"joined_{kind}_{plan}_{'fused' if fused else 'native'}_draw"
+            record_check(checks, name, partial(_joined_inputs, ctx.device, kind, plan, fused))
     record_check(checks, "activation_boundary", partial(_activation, ctx.device))
     record_check(checks, "qwen_activation", partial(_qwen_activation, ctx.device))
     return {"checks": checks}

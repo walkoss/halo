@@ -261,6 +261,13 @@ def _fused_dropout(layer, stock, x):
     with patch("halo.kernels.lora_projection.fused_dropout", wraps=native_dropout.fused_dropout) as kernel:
         _compare(layer, stock, x, True)
         assert [call.kwargs["pack"] for call in kernel.call_args_list] == [False, True]
+    # An unverified device draws natively and packs the byte mask on replay only.
+    with (
+        patch.object(native_dropout, "_verified", set()),
+        patch("halo.kernels.lora_projection._pack_mask", wraps=_pack_mask) as pack,
+    ):
+        _compare(layer, stock, x, True)
+        assert pack.call_count == 1
     # A discarded mask that replay never restored must fail, not read uninitialized bits.
     with patch("halo.kernels.lora_projection._checkpoint_discards", return_value=True):
         out = lora_dropout(x, 0.05)

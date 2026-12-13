@@ -38,7 +38,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_tok
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
 from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
-from halo.models.lora_projection import CachedProjection, ProjectionScope
+from halo.models.lora_projection import CachedProjection, ProjectionScope, joined_input
 
 
 def _stock_forward(cls):
@@ -62,6 +62,7 @@ _DECODER_FORWARDS = tuple(
 _QWEN_FORWARDS = tuple(
     (cls, cls.forward) for cls in (Qwen3Model, Qwen3DecoderLayer, Qwen3Attention, Qwen3MLP, swiglu.LigerSwiGLUMLP)
 )
+_MUSE_ATTENTION_FORWARD = MuseGlimmerTextAttention.forward
 _MUSE_MLP_FORWARD = _stock_forward(MuseGlimmerTextMLP)
 _SILU_FORWARD = _stock_forward(SiLUActivation)
 _LOSS_OVERRIDES = frozenset(("num_items_in_batch", "ignore_index", "shift_labels"))
@@ -325,6 +326,32 @@ def _rounded_down(down, gate, up, remat):
         ProjectionScope.down.reset(scope)
 
 
+def _single_readers(*layers):
+    """Return the layers if each frozen base reads its input exactly once, else none."""
+    for layer in layers:
+        base = getattr(layer, "base_layer", None)
+        if type(base) is not nn.Linear or (
+            "forward" in vars(base) and getattr(base.forward, "__func__", None) is not _linear
+        ):
+            return ()
+    return layers
+
+
+def _attention_forward(self, hidden_states, *args, **kwargs):
+    native = type(self).forward
+    planned = _activation_pass.get() is not None and native is _MUSE_ATTENTION_FORWARD
+    # The stock forward reads its input for Q, K and V in this order, then for the output gate.
+    layers = _single_readers(self.q_proj, self.k_proj, self.v_proj) if planned else ()
+    with joined_input(hidden_states, layers) as x:
+        return native(self, x, *args, **kwargs)
+
+
+def _bind_attention(layer):
+    module = getattr(layer, "self_attn", None)
+    if type(module) is MuseGlimmerTextAttention and "forward" not in vars(module):
+        module.forward = MethodType(_attention_forward, module)
+
+
 def _mlp_forward(self, x):
     state = _activation_pass.get()
     native = getattr(self, "_checkpoint_mlp_forward", type(self).forward)
@@ -335,12 +362,13 @@ def _mlp_forward(self, x):
     if muse and native is not _MUSE_MLP_FORWARD:
         return native(self, x)
     act = self.act_fn if muse else None
-    gate = self.gate_proj(x)
     if muse and not _has_plain_silu(act):
         # A late hook or custom activation must run before up-projection dropout.
+        gate = self.gate_proj(x)
         activated = act(gate) if boundary is None else boundary(act, gate)
         return self.down_proj(activated * self.up_proj(x))
-    up = self.up_proj(x)
+    with joined_input(x, _single_readers(self.gate_proj, self.up_proj) if muse else ()) as x:
+        gate, up = self.gate_proj(x), self.up_proj(x)
     if boundary is not None and not (gate.requires_grad and up.requires_grad):
         raise RuntimeError("MLP expansions stopped training after planning activation checkpointing")
     if native is swiglu.LigerSwiGLUMLP.forward:
@@ -490,7 +518,7 @@ def _activation_costs(config, layers, tokens, retained):
             type(attn) is not (Qwen3Attention if qwen else MuseGlimmerTextAttention)
             or attn.config is not config
             or attn.attention_dropout
-            or "forward" in vars(attn)
+            or ("forward" in vars(attn) and getattr(attn.forward, "__func__", None) is not _attention_forward)
             or (not qwen and (type(attn.gate_proj) is not nn.Linear or attn.gate_proj.weight.requires_grad))
             or type(mlp) not in ((Qwen3MLP, swiglu.LigerSwiGLUMLP) if qwen else (MuseGlimmerTextMLP,))
             or getattr(mlp.forward, "__self__", None) is not mlp
@@ -602,6 +630,7 @@ def _activation_checkpoint(layer, original):
         if "forward" in vars(module):
             module._checkpoint_mlp_forward = module.forward.__func__
         module.forward = MethodType(_mlp_forward, module)
+    _bind_attention(layer)
     return _selective_checkpoint(original, [], activation=module)
 
 
@@ -690,6 +719,7 @@ def _prepare_eager(model, args, kwargs):
                 module.forward = MethodType(_mlp_forward, module)
             if getattr(module.forward, "__func__", None) is _mlp_forward:
                 mlp = module
+                _bind_attention(layer)
         shared = ()
         if layer in live and mlp is not None:
             attn = layer.self_attn
