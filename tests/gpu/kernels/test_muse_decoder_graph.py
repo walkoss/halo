@@ -95,8 +95,14 @@ def run(ctx):
     with patch.dict(adapter.scaling, default=adapter.scaling["default"] * 2):
         forward()
     a = adapter.lora_A["default"]
-    with patch.object(a, "weight", torch.nn.Parameter(a.weight.detach().clone())):
+    # patch.object deletes and reinserts registered parameters, changing slot order.
+    original = a.weight
+    try:
+        a.weight = torch.nn.Parameter(original.detach().clone())
         forward()
+        assert graph.replays == 3
+    finally:
+        a.weight = original
     packed = torch.tensor([0, 32, 64], device=ctx.device, dtype=torch.int32)
     with patch.dict(
         opts,
