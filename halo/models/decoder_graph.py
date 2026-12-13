@@ -217,6 +217,28 @@ class _Surface:
         )
 
 
+def _private_unused_bytes(pool, device):
+    """Replay keeps this pool fixed. None means no allocator slack can safely be counted."""
+    if torch.cuda.memory.get_allocator_backend() != "native" or pool == (0, 0):
+        return None
+    segments = torch.cuda.memory_snapshot(pool, include_traces=False)
+    if not segments:
+        return None
+    unused = 0
+    for segment in segments:
+        total, allocated = segment.get("total_size"), segment.get("allocated_size")
+        if (
+            segment.get("segment_pool_id") != pool
+            or segment.get("device") != device.index
+            or type(total) is not int
+            or type(allocated) is not int
+            or not 0 <= allocated <= total
+        ):
+            return None
+        unused += total - allocated
+    return unused
+
+
 class DecoderGraph:
     """Own one static graph pair. A second outstanding forward takes the eager path."""
 
@@ -271,6 +293,7 @@ class DecoderGraph:
             self.grads = tuple(g.detach() for g in grads)
             del output, grads
             self.stream.wait_stream(stream)
+            self.private_unused = _private_unused_bytes(self.forward_graph.pool(), model.device)
 
     def unchanged(self):
         model = self.model()
@@ -387,5 +410,6 @@ def capture_decoder(model, length, activate, hooks):
         # Pin the MLP forward here and check the live checkpoint policy in _matches.
         graph = DecoderGraph(model, length, hooks, _Surface(model))
     model.forward = graph.forward
+    model._decoder_graph = ref(graph)
     graph.surface.install_training_mode()
     return graph

@@ -56,6 +56,8 @@ def _check(ctx):
     assert torch.equal(rng, torch.cuda.get_rng_state())
     graph = decoder.forward.__self__
     assert isinstance(graph, DecoderGraph)
+    if torch.cuda.memory.get_allocator_backend() == "native":
+        assert graph.private_unused is not None and graph.private_unused > 0
     assert all(
         not t.requires_grad and t.grad_fn is None for t in (graph.input, graph.output, graph.grad_output, *graph.grads)
     )
@@ -136,8 +138,28 @@ def _check(ctx):
     ):
         forward()
     assert graph.replays == 3
-    bad = forward()
+    with patch.dict(opts, position_ids=graph.positions + 1):
+        forward()
+        assert graph.replays == 3
+
+    first = forward()
     assert graph.replays == 4
+    unlabeled = model(inputs_embeds=x, **opts)
+    assert graph.replays == 4 and graph.unchanged()
+    assert all(mlp_checkpoint._plain_checkpoint(layer._gradient_checkpointing_func) for layer in decoder.layers)
+    torch.autograd.grad(unlabeled.logits.sum(), params)
+    torch.autograd.grad(first.loss, params)
+    torch.autograd.grad(forward().loss, params)
+    assert graph.replays == 5
+
+    # Enough for a frozen down projection, but not the all-activation plan.
+    with patch.object(mlp_checkpoint, "_budget", return_value=2 * 64 * cfg.hidden_size):
+        partial = forward()
+        assert graph.replays == 5 and graph.unchanged()
+        assert all(mlp_checkpoint._plain_checkpoint(layer._gradient_checkpointing_func) for layer in decoder.layers)
+        torch.autograd.grad(partial.loss, params)
+    bad = forward()
+    assert graph.replays == 6
     with torch.no_grad():
         graph.weights[0].add_(1)
     with pytest.raises(RuntimeError, match="changed before graph backward"):

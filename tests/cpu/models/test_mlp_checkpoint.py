@@ -393,6 +393,25 @@ def test_prepare_preserves_a_wrapper_that_copied_checkpoint_attributes():
     assert layer._gradient_checkpointing_func is original
 
 
+def test_graph_pool_counts_only_verified_private_slack(monkeypatch):
+    pool, device = (1, 0), torch.device("cuda:0")
+    segment = {"segment_pool_id": pool, "device": 0, "total_size": 4096, "allocated_size": 2048}
+    segments = [segment, dict(segment, allocated_size=1024)]
+
+    def snapshot(pool_id, *, include_traces):
+        assert pool_id == pool and not include_traces
+        return segments
+
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
+    assert decoder_graph._private_unused_bytes(pool, device) == 5120
+    for invalid in ({"allocated_size": 4097}, {"device": 1}, {"segment_pool_id": (0, 0)}):
+        segments[1] = segment | invalid
+        assert decoder_graph._private_unused_bytes(pool, device) is None
+    segments.clear()
+    assert decoder_graph._private_unused_bytes(pool, device) is None
+
+
 def test_budget_accounts_for_free_allocator_blocks_and_growth_of_loss_buffers(monkeypatch):
     config = SimpleNamespace(hidden_size=8, intermediate_size=32, num_hidden_layers=2, vocab_size=128)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 10000))
@@ -402,6 +421,10 @@ def test_budget_accounts_for_free_allocator_blocks_and_growth_of_loss_buffers(mo
     margin = 1 - mlp_checkpoint.DENSE_BUDGET_FRACTION
     assert mlp_checkpoint._budget(config, 1, 0) == 5000 - workspace_per_token - int(10000 * margin)
     assert mlp_checkpoint._budget(config, 2, 0) < 0
+    for unused, available in ((1500, 3500), (5000, 1000), (None, 1000)):
+        graph = SimpleNamespace(private_unused=unused)
+        expected = available - workspace_per_token - int(10000 * margin)
+        assert mlp_checkpoint._budget(config, 1, 0, graph=graph) == expected
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (90000, 100000))
     plan = mlp_checkpoint._LossPlan(None, torch.zeros(1, 16))
     assert mlp_checkpoint._budget(config, 16, 0, plan) == 94000 - 16 * workspace_per_token - int(100000 * margin)

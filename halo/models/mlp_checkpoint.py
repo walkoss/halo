@@ -395,9 +395,11 @@ def _selective_checkpoint(original, projections, *, activation=None, replay_mlp=
     return run
 
 
-def _budget(config, tokens, device, plan=None):
+def _budget(config, tokens, device, plan=None, graph=None):
     free, capacity = torch.cuda.mem_get_info(device)
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    if graph is not None:
+        available = free if graph.private_unused is None else max(free, available - graph.private_unused)
     # Reserve all decoder inputs and the unchunked loss (logits, log-softmax, and both gradients in fp32).
     working = tokens * (2 * config.hidden_size * config.num_hidden_layers + 4 * 4 * config.vocab_size)
     budget = available - working - int(capacity * (1 - DENSE_BUDGET_FRACTION))
@@ -655,7 +657,11 @@ def _prepare_eager(model, args, kwargs):
         and not (adapter.merged or adapter.disable_adapters or adapter.lora_variant)
     ):
         plan = None
-    budget = _budget(model.config, tokens, inputs.device, plan)
+    graph_ref = vars(model).get("_decoder_graph")
+    graph = graph_ref() if graph_ref is not None else None
+    if graph is not None and plan is None:
+        return
+    budget = _budget(model.config, tokens, inputs.device, plan, graph)
     if budget <= 0:
         return
     live = {}
@@ -663,6 +669,9 @@ def _prepare_eager(model, args, kwargs):
         selected = _plan(layers, tokens, budget, inputs.device)
     else:
         activations, selected = _checkpoint_plan(model.config, layers, tokens, budget, inputs.device, live)
+        # Projection wrappers mutate pinned forwards, even across outstanding backwards.
+        if graph is not None and (selected or len(activations) != len(layers)):
+            return
         for layer in activations:
             layer._gradient_checkpointing_func = _activation_checkpoint(layer, layer._gradient_checkpointing_func)
     for layer, projections in selected.items():
@@ -728,7 +737,7 @@ def _prepare_graph(retained, required, ranks, graph, args, kwargs, ready):
     ):
         tokens = graph.shape[1]
         compact = plan.compact
-        if _budget(cfg, tokens, model.device, plan) >= required:
+        if _budget(cfg, tokens, model.device, plan, graph) >= required:
             return True
         plan.compact = compact
     _prepare_eager(model, args, kwargs)
