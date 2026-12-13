@@ -10,11 +10,13 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
+from halo.kernels import native_dropout
 from halo.kernels.lora_projection import (
     LoraProjection,
     _apply_mask,
     _pack_mask,
     _restore_dropout,
+    lora_dropout,
     shared_dropout_projection,
 )
 from halo.models import mlp_checkpoint
@@ -226,6 +228,50 @@ def _selective_replay(layer, stock, x):
             torch.testing.assert_close(grads, reference, atol=0, rtol=0)
 
 
+def _fused_dropout(layer, stock, x):
+    device, index = x.device, x.device.index
+    assert index in native_dropout._verified
+    generator = torch.cuda.default_generators[index]
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid = sms * 8 * 256 * 8
+    for numel in (1024, 37 * 1024, grid, grid + 1024, 5 * grid - 1024, 2048 * 6656):
+        bits = torch.arange(numel, device=device).short().view(torch.bfloat16)
+        bits = torch.where(bits.isfinite(), bits, 0.0)
+        for p, seed, offset in ((0.05, 42, 0), (0.011582952964919402, 2**64 - 1, 400), (0.91, 7, 4 * (2**32 - 2))):
+            generator.manual_seed(seed)
+            assert native_dropout._matches_native(bits, p, seed, offset), (numel, p, seed, offset)
+    # Unsupported layouts, sizes and captured streams keep ATen's kernel.
+    supports = native_dropout.supports_fused_dropout
+    flat = x.detach().flatten()
+    assert supports(flat, 0.05) and not supports(flat[8:], 0.05) and not supports(flat[1:1025], 0.05)
+    assert not supports(flat.float(), 0.05) and not supports(flat, 1.0) and not supports(flat, 0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert not supports(flat, 0.05)
+    # A mismatch leaves the device unverified, and the check leaves the training stream alone.
+    state = torch.cuda.get_rng_state()
+    with patch.object(native_dropout, "_verified", set()) as verified:
+        with patch.object(native_dropout, "_matches_native", return_value=False):
+            native_dropout.warm_fused_dropout(device)
+        assert not verified and not supports(flat, 0.05)
+        native_dropout.warm_fused_dropout(device)
+        assert verified == {index}
+    assert torch.equal(state, torch.cuda.get_rng_state())
+    # One mask-free first pass and one packed replay, with both calls and their gradients exact.
+    with patch("halo.kernels.lora_projection.fused_dropout", wraps=native_dropout.fused_dropout) as kernel:
+        _compare(layer, stock, x, True)
+        assert [call.kwargs["pack"] for call in kernel.call_args_list] == [False, True]
+    # A discarded mask that replay never restored must fail, not read uninitialized bits.
+    with patch("halo.kernels.lora_projection._checkpoint_discards", return_value=True):
+        out = lora_dropout(x, 0.05)
+    try:
+        torch.autograd.grad(out.sum(), x)
+    except RuntimeError as exc:
+        assert "discarded its mask" in str(exc)
+    else:
+        raise AssertionError("Dropout backward accepted a discarded mask")
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="lora_projection")
 def run(ctx):
     torch.manual_seed(42)
@@ -245,6 +291,7 @@ def run(ctx):
             record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
             record_check(checks, "shared_dropout", partial(_shared_dropout, layer, x))
+            record_check(checks, "fused_dropout", partial(_fused_dropout, layer, stock, x))
             record_check(checks, "saved_layouts", partial(_saved_layouts, layer, x))
             with nn.modules.module.register_module_forward_hook(
                 lambda m, _, y: -y if m is layer.lora_B["default"] else None

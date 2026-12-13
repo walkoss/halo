@@ -5,9 +5,13 @@ from ctypes import c_float
 import torch
 import triton
 import triton.language as tl
+from torch.utils import checkpoint
 
 from halo.kernels.layout import aligned_rows
+from halo.kernels.native_dropout import fused_dropout, supports_fused_dropout
 from halo.kernels.rounded_swiglu import rounded_silu, supports_rounded_swiglu
+
+_FIRST_PASS_HOOK = "_checkpoint_hook.__init__.<locals>.pack_hook"
 
 
 @triton.jit
@@ -87,17 +91,19 @@ def _require_saved(t, shape, device, dtype=torch.bfloat16):
 
 
 class _PackedDropout(torch.autograd.Function):
-    """Keep the gradient edge to x but borrow gate storage for down projections."""
+    """Keep the gradient edge to x but return other storage: the dropped x, or the gate for down projections."""
 
     @staticmethod
-    def forward(ctx, x, packed, p, gate):
+    def forward(ctx, x, packed, p, value):
         ctx.save_for_backward(packed)
         ctx.scale = 1 / (1 - p)
-        return (x if gate is None else gate).detach()
+        return (x if value is None else value).detach()
 
     @staticmethod
     def backward(ctx, grad):
         (packed,) = ctx.saved_tensors
+        if packed.stride() == (0,):
+            raise RuntimeError("LoRA dropout discarded its mask, but no checkpoint replay restored it")
         packed = _require_saved(packed, (grad.numel() // 8,), grad.device, torch.uint8)
         if torch.is_grad_enabled():
             # PyTorch's differentiable dropout backward rounds the scaled mask first.
@@ -126,12 +132,33 @@ def _restore_dropout(x, mask, p, up=None):
     return _apply_mask(x, mask, 1 / c_float(1 - p).value, up)
 
 
+def _checkpoint_discards():
+    # Only the innermost hooks see a save. On its first pass a checkpoint keeps metadata, not the tensor.
+    hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    return (
+        hooks is not None and hooks[0].__qualname__ == _FIRST_PASS_HOOK and hooks[0].__module__ == checkpoint.__name__
+    )
+
+
+def lora_dropout(x, p):
+    """Native dropout's output and gradient from one fused kernel, without a byte mask."""
+    discard = _checkpoint_discards()
+    dropped, packed = fused_dropout(x, p, pack=not discard)
+    if discard:
+        # Replay is matched by shape, dtype and device. The zero stride marks a mask that was never drawn.
+        packed = torch.empty(1, dtype=torch.uint8, device=x.device).expand(x.numel() // 8)
+    return _PackedDropout.apply(x, packed, p, dropped)
+
+
 def shared_dropout_projection(x, weight, p, gate=None, up=None):
     # Native autograd would retain the full byte mask even after packing it.
     with torch.no_grad():
-        dropped, mask = torch.native_dropout(x, p, True)
-        packed = _pack_mask(mask)
-        del mask
+        if supports_fused_dropout(x, p):
+            dropped, packed = fused_dropout(x, p, pack=True)
+        else:
+            dropped, mask = torch.native_dropout(x, p, True)
+            packed = _pack_mask(mask)
+            del mask
     if gate is not None:
         # Share version counters without adding a second path to the expansions.
         gate, up = gate.detach(), up.detach()

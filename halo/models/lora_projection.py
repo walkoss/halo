@@ -9,7 +9,13 @@ from peft.tuners.lora.layer import Linear
 from torch import nn
 from torch.nn.modules import module
 
-from halo.kernels.lora_projection import LoraProjection, shared_dropout_projection, warm_packed_dropout
+from halo.kernels.lora_projection import (
+    LoraProjection,
+    lora_dropout,
+    shared_dropout_projection,
+    warm_packed_dropout,
+)
+from halo.kernels.native_dropout import supports_fused_dropout, warm_fused_dropout
 
 _LINEAR_FORWARD, _DROPOUT_FORWARD = nn.Linear.forward, nn.Dropout.forward
 
@@ -112,10 +118,8 @@ def _forward(self, x, *args, **kwargs):
     inputs = self._cast_input_dtype(x, a.weight.dtype)
     down = ProjectionScope.down.get()
     remat = down is not None and down[0] is self and down[1] is x and x._version == 0
-    if (
-        state is None
-        and (remat or self in ProjectionScope.shared.get())
-        and inputs is x
+    stock_dropout = (
+        inputs is x
         and _is_dense_bf16(x)
         and x.ndim == 3
         and x.requires_grad
@@ -133,8 +137,11 @@ def _forward(self, x, *args, **kwargs):
         and a._compiled_call_impl is None
         and dropout._compiled_call_impl is None
         and (not torch.is_autocast_enabled() or torch.get_autocast_dtype("cuda") == torch.bfloat16)
-    ):
+    )
+    if stock_dropout and state is None and (remat or self in ProjectionScope.shared.get()):
         hidden = shared_dropout_projection(x, a.weight, dropout.p, *(down[2:] if remat else ()))
+    elif stock_dropout and supports_fused_dropout(x, dropout.p):
+        hidden = a(lora_dropout(x, dropout.p))
     else:
         hidden = a(dropout(inputs))
     if (
@@ -171,6 +178,7 @@ def install_lora_projection(model: nn.Module) -> None:
                     with torch.no_grad():
                         h = b.weight.new_zeros((64, 64))
                         warm_packed_dropout(h)
+                        warm_fused_dropout(b.weight.device)
                         LoraProjection.apply(h.new_zeros((64, 128)), h, b.weight[:128], 2.0)
                     warmed = True
                 linear.forward = MethodType(_forward, linear)
