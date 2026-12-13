@@ -134,7 +134,8 @@ def fused(monkeypatch):
         out, mask = torch.native_dropout(x, p, True)
         return out, kernels._pack_mask(mask) if pack else None
 
-    monkeypatch.setattr(kernels, "supports_fused_dropout", lambda x, p: True)
+    for module in (kernels, lora_projection):
+        monkeypatch.setattr(module, "supports_fused_dropout", lambda x, p: True)
     monkeypatch.setattr(kernels, "fused_dropout", draw)
     return packs
 
@@ -265,12 +266,12 @@ def test_join_replays_projections_dropped_before_loss_backward(monkeypatch, join
     finally:
         mlp_checkpoint._loss_plan.reset(token)
     (queues,) = plan.caches
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 0))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (sum(q[0].out is None for q in queues.values()), 0))
     for name in ("memory_reserved", "memory_allocated"):
         monkeypatch.setattr(torch.cuda, name, lambda device: 0)
     # One byte short drops only the last projection. The others still replay their tuned output.
     mlp_checkpoint._release_caches(plan.caches, x.device, 1)
-    assert [queues[base][0] is None for base in bases] == [False] * (len(bases) - 1) + [True]
+    assert [queues[base][0].out is None for base in bases] == [False] * (len(bases) - 1) + [True]
     actual = _bits((out, *torch.autograd.grad(out.square().sum(), params)))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert joined == [(kind == "attention", len(names))]

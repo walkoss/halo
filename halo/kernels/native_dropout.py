@@ -3,6 +3,7 @@
 import logging
 from ctypes import c_float
 from functools import lru_cache
+from threading import Lock
 
 import torch
 import triton
@@ -15,6 +16,7 @@ _BLOCK = 2048
 _ATEN_BLOCK, _ATEN_BLOCKS_PER_SM = 256, 8
 # Devices whose kernel reproduced native_dropout bit for bit at load.
 _verified: set[int] = set()
+_reservation = Lock()
 
 
 @triton.jit
@@ -109,9 +111,17 @@ def supports_fused_dropout(x, p):
 
 
 def fused_dropout(x, p, pack):
-    """Return native_dropout's output and, if ``pack``, its mask at one bit per element. Advances the CUDA RNG."""
+    """Return native_dropout's output and, if ``pack``, its mask at one bit per element. Advances the CUDA RNG.
+
+    ATen reserves draws under the generator's own lock, which Python cannot take. No other thread may draw from the
+    device's default generator during this call. Saving and restoring the RNG around a checkpoint has the same limit.
+    """
     generator = torch.cuda.default_generators[x.device.index]
-    offset, blocks = generator.get_offset(), _grid_blocks(x.numel(), x.device)
+    blocks = _grid_blocks(x.numel(), x.device)
+    # Four draws per native thread and unroll step, as ATen reserves them. Reserve before launching anything.
+    with _reservation:
+        offset = generator.get_offset()
+        generator.set_offset(offset + 4 * triton.cdiv(x.numel(), 4 * _ATEN_BLOCK * blocks))
     programs, tiles = x.numel() // _BLOCK, 8 * _ATEN_BLOCK * blocks // _BLOCK
     out = torch.empty_like(x)
     packed = torch.empty(x.numel() // 8, dtype=torch.uint8, device=x.device) if pack else None
@@ -129,8 +139,6 @@ def fused_dropout(x, p, pack):
             enable_fp_fusion=False,
             enable_reflect_ftz=False,
         )
-    # Four draws per native thread and unroll step, reserved exactly as ATen does.
-    generator.set_offset(offset + 4 * triton.cdiv(x.numel(), 4 * _ATEN_BLOCK * blocks))
     return out, packed
 
 

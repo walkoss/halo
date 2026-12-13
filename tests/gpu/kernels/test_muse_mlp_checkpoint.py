@@ -404,6 +404,7 @@ def _joined_inputs(device, kind, plan, fused):
 
     original = partial(mlp_checkpoint.checkpoint, use_reentrant=False)
     *expected, curvature = evaluate(original)
+    native_dropout.warm_fused_dropout(device)
     install_lora_projection(block)
     block.forward = MethodType(mlp_checkpoint._attention_forward if attention else mlp_checkpoint._mlp_forward, block)
     mlp = torch.nn.Module() if attention else block

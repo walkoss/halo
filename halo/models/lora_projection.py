@@ -18,7 +18,7 @@ from halo.kernels.lora_projection import (
     shared_dropout_projection,
     warm_packed_dropout,
 )
-from halo.kernels.native_dropout import warm_fused_dropout
+from halo.kernels.native_dropout import supports_fused_dropout
 
 _LINEAR_FORWARD, _DROPOUT_FORWARD = nn.Linear.forward, nn.Dropout.forward
 
@@ -33,7 +33,7 @@ class ProjectionScope:
 
 
 class CachedProjection(NamedTuple):
-    out: torch.Tensor
+    out: torch.Tensor | None
     version: int
     weight: nn.Parameter
     weight_version: int
@@ -183,8 +183,9 @@ def _forward(self, x, *args, **kwargs):
     state = ProjectionScope.replay.get()
     queue = state[0].get(self.base_layer) if state else None
     entry = queue[0] if queue and state[1] else None
-    replay = entry is not None and entry.adapter is not None
-    if replay:
+    stamped = entry is not None and entry.adapter is not None
+    replay = stamped and entry.out is not None  # A released output recomputes, under the same stamps.
+    if stamped:
         if _adapter_stamp(self, a, b, dropout, scale) != entry.adapter:
             raise RuntimeError("LoRA adapter mutated before checkpoint replay")
         base = self.base_layer(x, tuned=True)
@@ -199,8 +200,10 @@ def _forward(self, x, *args, **kwargs):
         hidden = a(dropout(inputs))
     elif state is None and (remat or self in ProjectionScope.shared.get()):
         hidden = shared_dropout_projection(x, a.weight, dropout.p, *(down[2:] if remat else ()))
-    else:
+    elif supports_fused_dropout(x, dropout.p):
         hidden = a(lora_dropout(x, dropout.p))
+    else:
+        hidden = a(dropout(inputs))
     if (
         not (module._global_forward_hooks or module._global_forward_pre_hooks)
         and not (module._global_backward_hooks or module._global_backward_pre_hooks)
@@ -235,7 +238,6 @@ def install_lora_projection(model: nn.Module) -> None:
                     with torch.no_grad():
                         h = b.weight.new_zeros((64, 64))
                         warm_packed_dropout(h)
-                        warm_fused_dropout(b.weight.device)
                         LoraProjection.apply(h.new_zeros((64, 128)), h, b.weight[:128], 2.0)
                     warmed = True
                 linear.forward = MethodType(_forward, linear)

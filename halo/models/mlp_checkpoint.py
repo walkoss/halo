@@ -38,8 +38,9 @@ from transformers.models.qwen3.modeling_qwen3 import (
 
 from halo.kernels import selected_logprobs, tiled_softcap
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows, next_token_targets
+from halo.kernels.native_dropout import warm_fused_dropout
 from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu, warm_rounded_swiglu
-from halo.models.centered_rms_norm import fuses_residuals
+from halo.models.centered_rms_norm import fuse_residual_norms, fuses_residuals
 from halo.models.decoder_graph import DecoderGraph, capture_decoder
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.head_transform import MuseHeadTransform
@@ -130,16 +131,20 @@ def _has_stock_loss(trainer):
 
 def _release_caches(caches, device, needed):
     """Drop projection outputs, which replay recomputes exactly, until ``needed`` bytes are available."""
-    free, _ = torch.cuda.mem_get_info(device)
-    short = needed - free - torch.cuda.memory_reserved(device) + torch.cuda.memory_allocated(device)
+
+    def available():
+        free, _ = torch.cuda.mem_get_info(device)
+        return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
     # Backward reaches the first layers last, so their caches would stay live longest.
     for queue in (q for queues in caches for q in reversed(queues.values())):
-        for i, entry in enumerate(queue):
-            if short <= 0:
+        for i in range(len(queue)):
+            # Measure after every drop: an output that something else still holds frees nothing.
+            if available() >= needed:
                 return
-            if entry is not None:
-                queue[i] = None
-                short -= entry.out.nbytes
+            if queue[i] is not None:
+                # Keep the weight and adapter stamps, so that replay still rejects a mutation.
+                queue[i] = queue[i]._replace(out=None)
 
 
 def _has_bf16_metrics(model):
@@ -407,8 +412,11 @@ def _linear(self, input, *, tuned=False):
     out, version, saved_weight, weight_version, adapter = entry
     if tuned != (adapter is not None):
         raise RuntimeError("LoRA adapter changed before checkpoint replay")
-    if out._version != version or weight is not saved_weight or weight._version != weight_version:
+    released = out is None
+    if weight is not saved_weight or weight._version != weight_version or not (released or out._version == version):
         raise RuntimeError("Cached projection or frozen weight mutated before checkpoint replay")
+    if released:
+        return nn.Linear.forward(self, input)
     if (
         not supported
         or input.shape != (*out.shape[:-1], weight.size(1))
@@ -990,6 +998,8 @@ def install_mlp_checkpoint(model: nn.Module, *, trainer=None) -> None:
             _install_compact_loss(module, trainer)
         if type(module) is MuseGlimmerTextModel and _prepare not in module._forward_pre_hooks.values():
             warm_rounded_swiglu(device)
+            warm_fused_dropout(device)
+            fuse_residual_norms(module)
             module.register_forward_pre_hook(_prepare, with_kwargs=True)
             if trainer is not None:
                 _warm_decoder_graph(module, trainer)

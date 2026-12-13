@@ -15,7 +15,12 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 
 from halo.kernels import centered_rms_norm
 from halo.kernels.rotary import Rotary
-from halo.models.centered_rms_norm import _add_norm, apply_centered_rms_norm, fuses_residuals
+from halo.models.centered_rms_norm import (
+    _add_norm,
+    apply_centered_rms_norm,
+    fuse_residual_norms,
+    fuses_residuals,
+)
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -150,6 +155,8 @@ def _layer(device, stock):
     config._attn_implementation = "eager"
     layer = MuseGlimmerTextDecoderLayer(config, layer_idx=0).to(device, torch.bfloat16).train()
     apply_centered_rms_norm(layer)
+    assert MuseGlimmerTextDecoderLayer.forward is stock  # Norms alone leave the layer forward in place.
+    fuse_residual_norms(layer)
     assert fuses_residuals(MuseGlimmerTextDecoderLayer.forward)
     norms = [m for m in layer.modules() if type(m) is MuseGlimmerTextCenteredRMSNorm]
     for norm in norms:

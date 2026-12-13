@@ -5,6 +5,7 @@ import runpy
 import sys
 from functools import partial, wraps
 from types import MethodType, SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
@@ -592,21 +593,40 @@ def test_released_caches_replay_exactly_and_stop_at_the_shortfall(monkeypatch):
         base.forward = MethodType(mlp_checkpoint._linear, base)
     run = mlp_checkpoint._selective_checkpoint(partial(checkpoint, use_reentrant=False), bases)
     size = 5 * 8 * 4
+    live = []
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (size, 10 * size))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 3 * size)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 2 * size)
-    for needed, dropped in ((2 * size, 0), (2 * size + 1, 1), (4 * size, 2), (9 * size, 3)):
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: size * (sum(r() is not None for r in live) - 1))
+
+    def forward():
         plan = mlp_checkpoint._LossPlan(None, None)
         token = mlp_checkpoint._loss_plan.set(plan)
         try:
             out = run(layer, x)
         finally:
             mlp_checkpoint._loss_plan.reset(token)
+        entries = [queue[0] for queues in plan.caches for queue in queues.values()]
+        live[:] = [ref(entry.out) for entry in entries]
+        return out, plan, entries[-1]
+
+    for needed, dropped in ((2 * size, 0), (2 * size + 1, 1), (4 * size, 2), (9 * size, 3)):
+        out, plan = forward()[:2]
         mlp_checkpoint._release_caches(plan.caches, x.device, needed)
         with _Count() as count:
             actual = torch.autograd.grad(out.sum(), x)[0]
         assert count.calls == dropped
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # The first output dropped is still held here, so it frees nothing and a second one must go.
+    out, plan, held = forward()
+    mlp_checkpoint._release_caches(plan.caches, x.device, 2 * size + 1)
+    assert [queue[0].out is None for queue in plan.caches[0].values()] == [False, True, True]
+    del held
+    # A released output still guards its frozen weight.
+    with torch.no_grad():
+        bases[-1].weight.add_(1)
+    with pytest.raises(RuntimeError, match="mutated before checkpoint replay"):
+        out.sum().backward()
 
 
 def test_tiled_credit_requires_library_loss_methods():

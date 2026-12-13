@@ -298,6 +298,9 @@ def run(ctx):
             record_check(checks, "selective_replay", partial(_selective_replay, layer, stock, x[:, :64].contiguous()))
         if width == 256:
             record_check(checks, "shared_dropout", partial(_shared_dropout, layer, x))
+            # Only the opt-in checkpoint plan admits the redrawn dropout; the projection alone keeps the native one.
+            assert not native_dropout._verified
+            native_dropout.warm_fused_dropout(ctx.device)
             record_check(checks, "fused_dropout", partial(_fused_dropout, layer, stock, x))
             # Nodes created in backward carry the engine thread's sequence numbers. With two threads, the order of
             # second-derivative sums depends on how many nodes earlier checks created.

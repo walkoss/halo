@@ -143,11 +143,19 @@ def fuses_residuals(forward) -> bool:
     return getattr(forward, "__wrapped__", None) is _layer_forward
 
 
-def _patch_residuals():
-    """Idempotent. A layer forward replaced since import stays in place."""
-    if MuseGlimmerTextDecoderLayer.forward is _LAYER_FORWARD:
+def fuse_residual_norms(model: nn.Module) -> None:
+    """Warm the fused sum for installed text norms, then replace the layer forward process-wide.
+
+    Idempotent. A layer forward replaced since import stays in place.
+    """
+    norms = [m for m in model.modules() if getattr(vars(m).get("forward"), "__func__", None) is _forward]
+    with torch.inference_mode(False), torch.enable_grad():
+        for weight, eps in {(m.weight.device, m.weight.numel()): (m.weight, m.eps) for m in norms}.values():
+            x = weight.new_zeros((weight.numel(),), requires_grad=True)
+            centered_rms_norm(x, torch.zeros_like(x), eps, x).backward(x.detach())
+    if norms and MuseGlimmerTextDecoderLayer.forward is _LAYER_FORWARD:
         names = tuple(inspect.signature(_layer_forward).parameters)
-        verify_upstream_parameters(_LAYER_FORWARD, names, "apply_centered_rms_norm")
+        verify_upstream_parameters(_LAYER_FORWARD, names, "fuse_residual_norms")
         patch_layer_forward(MuseGlimmerTextDecoderLayer, _layer_forward)
 
 
@@ -184,11 +192,6 @@ def apply_centered_rms_norm(model: nn.Module) -> None:
             with torch.inference_mode(False), torch.enable_grad():
                 x = weight.new_zeros((width,), requires_grad=True)
                 scale = None if forward is _qk_forward else torch.zeros_like(x)
-                out = centered_rms_norm(x, scale, module.eps)
-                if scale is not None:
-                    out = centered_rms_norm(out, scale, module.eps, x)
-                out.backward(x.detach())
+                centered_rms_norm(x, scale, module.eps).backward(x.detach())
             warmed.add(key)
         module.forward = MethodType(forward, module)
-        if forward is _forward:
-            _patch_residuals()

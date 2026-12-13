@@ -31,7 +31,6 @@ def _check(ctx):
     cfg.sliding_window = 128
     base = type(tiny)(tiny.config).to(ctx.device, torch.bfloat16)
     apply_centered_rms_norm(base)
-    assert fuses_residuals(type(base.model.language_model.layers[0]).forward)
     targets = r".*language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\..*_proj)"
     model = get_peft_model(
         base,
@@ -43,6 +42,7 @@ def _check(ctx):
     native = decoder.forward
     install_lora_projection(model)
     mlp_checkpoint.install_mlp_checkpoint(model)
+    assert fuses_residuals(type(decoder.layers[0]).forward)
     rng = torch.cuda.get_rng_state()
     if torch.cuda.get_device_capability()[0] >= 10:
         cfg._attn_implementation = "flash_attention_4"
