@@ -1,5 +1,8 @@
 """CUDA loss and selective checkpoint replay against native dense LoRA autograd."""
 
+import os
+import subprocess
+import sys
 from copy import deepcopy
 from functools import partial
 from tempfile import TemporaryDirectory
@@ -29,6 +32,7 @@ from halo.kernels.rounded_swiglu import RoundedSwiGLU, supports_rounded_swiglu
 from halo.models import mlp_checkpoint
 from halo.models.lora_projection import install_lora_projection
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 
@@ -137,6 +141,34 @@ def _row_reduction(device):
             selected_logprobs.warm_selected_logprobs(device, vocab)
             x = torch.randn((8, vocab), device=device, dtype=torch.bfloat16)
             assert selected_logprobs.selected_logprobs(x, i[:8] % vocab, 3)[1] is not None
+
+
+_INVALID_TARGET = """
+import os, sys, torch
+from halo.kernels import selected_logprobs
+device = torch.device("cuda", 0)
+selected_logprobs.warm_selected_logprobs(device, 16384)
+x = torch.zeros((8, 16384), device=device, dtype=torch.bfloat16)
+index = torch.zeros((8, 1), device=device, dtype=torch.long)
+index[3] = int(sys.argv[1])
+try:
+    selected_logprobs.selected_logprobs(x, index, 8)
+    torch.cuda.synchronize()
+    print("TARGET:accepted")
+except RuntimeError as exc:
+    print("TARGET:" + ("rejected" if "device-side assert" in str(exc) else str(exc)))
+sys.stdout.flush()
+os._exit(0)  # The failed assertion leaves CUDA unusable in this process.
+"""
+
+
+def _invalid_targets(device):
+    # Like native cross-entropy, classes outside the vocabulary stop the run. Only a fresh process survives the check.
+    for index, expected in ((16383, "accepted"), (16384, "rejected"), (-1, "rejected"), (1 << 40, "rejected")):
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", str(device.index))}
+        command = [sys.executable, "-c", _INVALID_TARGET, str(index)]
+        done = subprocess.run(command, capture_output=True, text=True, env=env, cwd=REPO_ROOT, timeout=300)
+        assert f"TARGET:{expected}" in done.stdout, (index, done.stdout[-500:], done.stderr[-1500:])
 
 
 def _compact_loss(device):
@@ -636,6 +668,7 @@ def run(ctx):
     torch.manual_seed(47)
     checks = {}
     record_check(checks, "row_reduction", partial(_row_reduction, ctx.device))
+    record_check(checks, "invalid_targets", partial(_invalid_targets, ctx.device))
     record_check(checks, "compact_loss", partial(_compact_loss, ctx.device))
     record_check(checks, "tiled_loss", partial(_tiled_loss, ctx.device))
     record_check(checks, "row_backward", partial(_row_backward, ctx.device))

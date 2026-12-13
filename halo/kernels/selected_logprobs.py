@@ -38,7 +38,7 @@ def _halve(v, ROWS: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
-def _forward(X, Index, Values, Peaks, V: tl.constexpr):
+def _forward(X, Target, Values, Peaks, V: tl.constexpr):
     row = tl.program_id(0)
     X += row.to(tl.int64) * V
     i = tl.arange(0, 4096)
@@ -61,7 +61,7 @@ def _forward(X, Index, Values, Peaks, V: tl.constexpr):
     acc = _halve(_halve(_halve(_halve(_halve(acc, 32, 16), 32, 8), 32, 4), 32, 2), 32, 1)
     acc = _halve(_halve(_halve(_halve(_halve(acc, 1, 16), 1, 8), 1, 4), 1, 2), 1, 1)
     logsum = libdevice.log(tl.sum(tl.reshape(acc, (1,)), 0))
-    target = tl.load(X + tl.load(Index + row)).to(tl.float32)
+    target = tl.load(Target + row).to(tl.float32)
     tl.store(Values + row, (target - maximum) - logsum)
     tl.store(Peaks + 2 * row, maximum)
     tl.store(Peaks + 2 * row + 1, 0.0 - logsum)
@@ -87,8 +87,10 @@ def _launch_backward(logits, indices, peaks, grad, out=None, cap=None):
 def _launch_forward(logits, indices):
     rows, vocab = logits.shape
     values, peaks = (torch.empty((rows, n), dtype=torch.float32, device=logits.device) for n in (1, 2))
+    # Native gather asserts that every class is in range. The kernel alone would read past its row.
+    targets = logits.gather(1, indices)
     with torch.cuda.device(logits.device):
-        _forward[(rows,)](logits, indices, values, peaks, vocab, enable_reflect_ftz=False)
+        _forward[(rows,)](logits, targets, values, peaks, vocab, enable_reflect_ftz=False)
     return values, peaks
 
 
