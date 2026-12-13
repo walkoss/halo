@@ -461,7 +461,8 @@ def _has_plain_silu(act):
 def _rounded_down(down, gate, up, remat):
     gated = RoundedSwiGLU.apply(gate, up)
     if not remat:
-        return down(gated)
+        with joined_input(gated, _single_readers(down)) as gated:
+            return down(gated)
     scope = ProjectionScope.down.set((down, gated, gate, up))
     try:
         return down(gated)

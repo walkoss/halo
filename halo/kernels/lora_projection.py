@@ -72,8 +72,9 @@ def _join(Head, G0, A0, Mask0, Base0, s0, G1, A1, Mask1, Base1, s1, G2, A2, Mask
     if Head is not None:
         total = tl.load(Head + i) + total
     total = total + tl.load(Base0 + i)
-    total = total + _adapter_grad(G1, A1, Mask1, m, n, D, s1)
-    total = total + tl.load(Base1 + i)
+    if G1 is not None:
+        total = total + _adapter_grad(G1, A1, Mask1, m, n, D, s1)
+        total = total + tl.load(Base1 + i)
     if G2 is not None:
         total = total + _adapter_grad(G2, A2, Mask2, m, n, D, s2)
         total = total + tl.load(Base2 + i)
@@ -109,10 +110,11 @@ def warm_packed_dropout(x):
     adapter = (x, a, packed.new_zeros(1024), a, 2.0)
     _join_gradients(a, [adapter] * 3)
     _join_gradients(None, [adapter] * 2)
+    _join_gradients(None, [adapter])
 
 
 def _join_gradients(head, adapters):
-    """Sum an optional later reader and two or three ``(rank, A, packed, base, scale)`` in execution order."""
+    """Sum an optional later reader and one to three ``(rank, A, packed, base, scale)`` in execution order."""
     tensors = [[aligned_rows(t) for t in adapter[:4]] for adapter in adapters]
     base = tensors[0][3]
     width = base.size(-1)

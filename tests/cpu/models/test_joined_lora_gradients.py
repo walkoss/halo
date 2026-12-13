@@ -226,7 +226,9 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, monkeypat
     assert torch.equal(state, final)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     # Only the two first-order backwards join. The differentiable ones keep every native node.
-    assert joined == [(kind == "attention", len(names))] * 2
+    # The down projection joins on its own, unless it rebuilds its input.
+    down = [(False, 1)] if kind == "mlp" and plan != "rebuilt" else []
+    assert joined == [*down, (kind == "attention", len(names))] * 2
     if packs is not None:
         # Only a checkpoint's first pass draws without a mask.
         first = len(names) + 1
@@ -236,7 +238,7 @@ def test_joined_gradients_match_native_bits_and_higher_orders(request, monkeypat
     # The same replay without the join gives every order the same bits.
     monkeypatch.setattr(mlp_checkpoint, "_single_readers", lambda *layers: ())
     separate, separate_second, final = evaluate(run)
-    assert len(joined) == 2 and torch.equal(state, final)
+    assert len(joined) == 2 * (1 + len(down)) and torch.equal(state, final)
     torch.testing.assert_close((actual, second), (separate, separate_second), rtol=0, atol=0)
     if kind == "attention":
         # RoundedSwiGLU already rounds the MLP's second derivative differently from stock: it applies SiLU's
@@ -274,7 +276,7 @@ def test_join_replays_projections_dropped_before_loss_backward(monkeypatch, join
     assert [queues[base][0].out is None for base in bases] == [False] * (len(bases) - 1) + [True]
     actual = _bits((out, *torch.autograd.grad(out.square().sum(), params)))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert joined == [(kind == "attention", len(names))]
+    assert joined == [(False, 1)] * (kind == "mlp") + [(kind == "attention", len(names))]
 
 
 def test_hooks_custom_bases_and_partial_tiles_keep_native_edges(joined):

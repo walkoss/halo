@@ -377,14 +377,14 @@ def _rounded_gate(device):
 
 def _join_kernel(device):
     """One kernel against the native GEMM, dropout backward and one bf16 addition per gradient, at release width."""
-    shape = (2, 256, 6656)
 
     def draw(*size, scale=1.0):
         return torch.randn(size, device=device, dtype=torch.bfloat16).mul_(scale)
 
     for p in (0.05, 0.011582952964919402, 0.37):
         scale = 1 / (1 - p)
-        for count in (2, 3):
+        for count, width in ((1, 19968), (2, 6656), (3, 6656)):
+            shape = (2, 256, width)
             # Ordinary gradients, mixed magnitudes, subnormal results and exact cancellation.
             for case, size in (("plain", 1e-3), ("mixed", 1e-3), ("tiny", 1e-20), ("cancel", 1e-3)):
                 total = head = draw(*shape, scale=size * size) if count == 3 else None
@@ -462,7 +462,9 @@ def _joined_inputs(device, kind, plan, fused):
         *actual, second = evaluate(run)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         # Both first-order backwards join. The differentiable ones keep every native node.
-        assert kernel.call_count == 2
+        # The down projection joins on its own, unless it rebuilds its input.
+        joins = 2 if attention or plan == "rebuilt" else 4
+        assert kernel.call_count == joins
         first = len(names) + 1
         if fused:
             # Only a checkpoint's first pass draws without a mask.
@@ -474,7 +476,7 @@ def _joined_inputs(device, kind, plan, fused):
         # The same replay without the join gives every order the same bits.
         with patch.object(mlp_checkpoint, "_single_readers", return_value=()):
             separate = evaluate(run)
-        assert kernel.call_count == 2
+        assert kernel.call_count == joins
         torch.testing.assert_close((*actual, second), separate, rtol=0, atol=0)
     if attention:
         # RoundedSwiGLU already rounds the MLP's second derivative differently from stock: it applies SiLU's
