@@ -609,16 +609,19 @@ def test_released_caches_replay_exactly_and_stop_at_the_shortfall(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_tiled_credit_requires_library_loss_and_step_methods():
+def test_tiled_credit_requires_library_loss_methods():
     stock = sft.DistributedSFTTrainer
     trainer = stock.__new__(stock)
     trainer.compute_loss_func = None
-    assert mlp_checkpoint._has_stock_step(trainer)
-    trainer.training_step = wraps(stock.training_step)(lambda *args: None)
-    assert not mlp_checkpoint._has_stock_step(trainer)
-    del trainer.training_step
+    assert mlp_checkpoint._has_stock_loss(trainer)
+    # A wrapper around the step receives the loss, not the logits.
+    trainer.training_step = lambda *args: None
+    assert mlp_checkpoint._has_stock_loss(trainer)
+    trainer.compute_loss = lambda *args: None
+    assert not mlp_checkpoint._has_stock_loss(trainer)
+    del trainer.compute_loss
     trainer.compute_loss_func = lambda *args: None
-    assert not mlp_checkpoint._has_stock_step(trainer)
+    assert not mlp_checkpoint._has_stock_loss(trainer)
 
     class Custom(stock):
         @wraps(stock.compute_loss)
@@ -627,7 +630,7 @@ def test_tiled_credit_requires_library_loss_and_step_methods():
 
     trainer = Custom.__new__(Custom)
     trainer.compute_loss_func = None
-    assert not mlp_checkpoint._has_stock_step(trainer)
+    assert not mlp_checkpoint._has_stock_loss(trainer)
 
 
 def test_batched_metrics_require_live_unwrapped_trainer_without_amp():

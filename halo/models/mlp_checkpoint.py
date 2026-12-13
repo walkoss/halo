@@ -115,13 +115,12 @@ class _LossPlan:
     caches: list = field(default_factory=list)
 
 
-def _has_stock_step(trainer):
-    # Only library code may see the logits between forward and backward.
-    names = ("compute_loss", "training_step")
-    owners = [vars(cls)[name] for cls in type(trainer).__mro__ for name in names if name in vars(cls)]
+def _has_stock_loss(trainer):
+    # Library compute_loss methods return only the loss to training_step, so a wrapper there never holds the logits.
+    owners = [vars(cls)["compute_loss"] for cls in type(trainer).__mro__ if "compute_loss" in vars(cls)]
     return (
         trainer.compute_loss_func is None
-        and vars(trainer).keys().isdisjoint(names)
+        and "compute_loss" not in vars(trainer)
         and all(
             getattr(f, "__globals__", {}).get("__name__", "").partition(".")[0] in ("halo", "trl", "transformers")
             for f in owners
@@ -281,7 +280,7 @@ def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, *
     plan.stock_tiles = (
         tiled_softcap.uses_multiple_tiles(labels.numel())
         and _has_bf16_metrics(model)
-        and _has_stock_step(trainer_ref())
+        and _has_stock_loss(trainer_ref())
     )
     outputs = model.model(input_ids=input_ids, **kwargs)
     hidden = slice_logits_to_keep(outputs.last_hidden_state, 0)
