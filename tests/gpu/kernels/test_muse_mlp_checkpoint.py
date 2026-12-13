@@ -317,8 +317,10 @@ def _joined_inputs(device, kind, plan, fused):
         state = torch.cuda.get_rng_state(device)
         loss = out.square().sum()
         grads = [g for _ in range(2) for g in torch.autograd.grad(loss, params, retain_graph=True)]
-        higher = torch.autograd.grad(loss, params, create_graph=True)
-        second = torch.autograd.grad(sum(g.square().sum() for g in higher), params)
+        # Nodes created on the engine thread would order second-derivative sums by that thread's history.
+        with torch.autograd.set_multithreading_enabled(False):
+            higher = torch.autograd.grad(loss, params, create_graph=True)
+            second = torch.autograd.grad(sum(g.square().sum() for g in higher), params)
         bits = [t.view(torch.int16) for t in (out, *grads, *higher)]
         return bits, state, [t.view(torch.int16) for t in second]
 
