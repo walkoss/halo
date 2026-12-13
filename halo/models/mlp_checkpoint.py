@@ -246,9 +246,9 @@ def _text_forward(model, plan, transform, input_ids, labels, return_dict=None, *
     outputs = model.model(input_ids=input_ids, **kwargs)
     hidden = slice_logits_to_keep(outputs.last_hidden_state, 0)
     options = {k: v for k, v in kwargs.items() if k in _TEXT_OPTIONS}
-    if plan.compact:
-        if model.loss_function is not _causal_loss or not _has_frozen_head(model, labels):
-            raise RuntimeError("Muse head or loss changed after budgeting for compact CE; unset HALO_MUSE_REPLAY.")
+    if plan.compact and (model.loss_function is not _causal_loss or not _has_frozen_head(model, labels)):
+        raise RuntimeError("Muse head or loss changed after budgeting for compact CE; unset HALO_MUSE_REPLAY.")
+    if plan.compact and tiled_softcap.uses_multiple_tiles(labels.numel()):
         logits, tiles = tiled_softcap.tiled_softcap(model.lm_head(hidden), transform.logit_scale, transform.softcap)
         options["_replay"] = logits, tiles, transform.softcap
     else:

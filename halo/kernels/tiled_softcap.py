@@ -92,6 +92,11 @@ def tiled_softcap(raw, scale, cap):
     return logits, tuple(tiles)
 
 
+def uses_multiple_tiles(rows):
+    """Only multiple tiles allow backward to release storage incrementally."""
+    return rows > _ROWS
+
+
 def warmed_for(device, vocab, scale, cap):
     return (device, vocab, scale, cap) in _warmed
 

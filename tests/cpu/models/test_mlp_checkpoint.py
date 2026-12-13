@@ -575,16 +575,24 @@ def test_batched_metrics_require_live_unwrapped_trainer_without_amp():
     assert not known()
 
 
-def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch):
+def test_softcap_requires_more_than_one_tile():
+    softcap = mlp_checkpoint.tiled_softcap
+    assert not softcap.uses_multiple_tiles(softcap._ROWS - 1)
+    assert not softcap.uses_multiple_tiles(softcap._ROWS)
+    assert softcap.uses_multiple_tiles(softcap._ROWS + 1)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch, batch):
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
     model.lm_head.requires_grad_(False)
-    ids = torch.arange(8).view(1, -1)
+    ids = torch.arange(8).repeat(batch, 1)
     options = {"input_ids": ids, "labels": ids, "use_cache": False, "output_hidden_states": True}
     native = model(**options)
     mlp_checkpoint._install_compact_loss(model)
     monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "warmed_for", lambda *_: True)
     calls = []
-    offsets = torch.tensor([0, 8], dtype=torch.int32)
+    offsets = torch.arange(batch + 1, dtype=torch.int32) * 8
     metadata = {"cu_seq_lens_q": offsets, "cu_seq_lens_k": offsets, "max_length_q": 8, "max_length_k": 8}
     decoder = model.model.language_model
     forward = decoder.forward
@@ -610,6 +618,11 @@ def test_text_forward_keeps_varlen_metadata_and_respects_head_hooks(monkeypatch)
     monkeypatch.setattr(decoder, "forward", capture)
     monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "tiled_softcap", cap)
     with model.model.language_model.register_forward_pre_hook(authorize):
+        monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "_ROWS", ids.numel())
+        single = model(**options, **metadata)
+        torch.testing.assert_close(single.to_tuple(), native.to_tuple(), rtol=0, atol=0)
+        assert not calls
+        monkeypatch.setattr(mlp_checkpoint.tiled_softcap, "_ROWS", ids.numel() - 1)
         actual = model(**options, **metadata)
         torch.testing.assert_close(actual.to_tuple(), native.to_tuple(), rtol=0, atol=0)
         other = model(**options, **metadata, custom_flag=custom)
