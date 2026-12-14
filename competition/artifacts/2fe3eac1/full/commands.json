@@ -1,0 +1,27 @@
+{
+  "environment": {
+    "HALO_MUSE_REPLAY": "1"
+  },
+  "report": [
+    "python",
+    "-u",
+    "scripts/benchmarks/reference/compare.py",
+    "report",
+    "/tmp/results"
+  ],
+  "run": [
+    "python",
+    "-u",
+    "scripts/benchmarks/reference/compare.py",
+    "run",
+    "muse-glimmer-30b-sft-lora-1gpu",
+    "--base",
+    "70cd62be9e925056afac9b8fa005bb72573079f8",
+    "--repeats",
+    "3",
+    "--root",
+    "/tmp/ref",
+    "--out",
+    "/tmp/results"
+  ]
+}
